@@ -15,7 +15,7 @@ NC='\033[0m'
 
 # ---------- 全局变量 ----------
 APP_NAME="Nginx-X"
-APP_VERSION="3.4.22"
+APP_VERSION="3.4.23"
 # Alpine 的 nginx 把 server 配置放在 http.d，其他系统用 conf.d
 if [[ -f /etc/nginx/http.d ]] || [[ -d /etc/nginx/http.d ]]; then
   CONF_DIR="/etc/nginx/http.d"
@@ -1841,8 +1841,8 @@ nx_managed_conf_is_helper() {
   local file="$1" base domain
   base="${file##*/}"
   case "$base" in
-    nginx_status.conf|00-websocket-map.conf|00-nx-domain-only.conf) return 0 ;;
-    nginx_status.conf.*|00-websocket-map.conf.*|00-nx-domain-only.conf.*)
+    nginx_status.conf|00-websocket-map.conf|00-nx-domain-only.conf|00-nx-forward-proxy.conf) return 0 ;;
+    nginx_status.conf.*|00-websocket-map.conf.*|00-nx-domain-only.conf.*|00-nx-forward-proxy.conf.*)
       [[ "$base" != *.conf ]]; return $? ;;
     acme-challenge-*.conf)
       domain="${base#acme-challenge-}"; domain="${domain%.conf}"
@@ -2743,10 +2743,10 @@ config_entry_menu() {
     echo "2) 外部反代"
     echo "3) 配置列表"
     echo "4) 导入已有配置"
-    echo "5) 系统DNS设置"
+    echo "6) 通用转发端口（一个端口反代任意域名）"
     echo "0) 返回上级"
     echo "=============================="
-    read -rp "请选择（0-5）: " c || return 0
+    read -rp "请选择（0-6）: " c || return 0
 
     case "$c" in
       1) run_menu_action_paused add_reverse_proxy ;;
@@ -2754,8 +2754,9 @@ config_entry_menu() {
       3) config_manage_menu ;;
       4) run_menu_action import_existing_confs; pause ;;
       5) dns_setup_menu ;;
+      6) nx_forward_menu ;;
       0) return 0 ;;
-      *) warn "无效输入。请输入 0-5 之间的菜单编号。"; pause ;;
+      *) warn "无效输入。请输入 0-6 之间的菜单编号。"; pause ;;
     esac
   done
 }
