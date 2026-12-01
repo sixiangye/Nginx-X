@@ -33,3 +33,13 @@ if [[ -f /etc/nginx/http.d ]] || [[ -d /etc/nginx/http.d ]]; then
       *) warn "无效输入。请输入 0-6 之间的菜单编号。"; pause ;;
     esac
   done
+
+
+@@ -3500,7 +3502,7 @@
+  fi
+fi
+NX_LIB_DIR="${NX_LIB_DIR:-${SCRIPT_DIR}/lib}"
+for nx_module in dependencies repositories templates certificates transactions access https diagnostics backend forward; do
+  if [[ ! -r "${NX_LIB_DIR}/${nx_module}.sh" ]]; then
+    error "缺少模块：${NX_LIB_DIR}/${nx_module}.sh，请重新运行 install.sh。"
+    if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; else return 1; fi
