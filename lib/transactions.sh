@@ -219,17 +219,41 @@ nx_move_conf() {
 }
 
 enable_conf() {
-  local file="${1:-}"
-  [[ "$file" == *.conf.bak ]] || { error "只能启用 .conf.bak 站点。"; return 1; }
-  nx_transaction nx_move_conf "$CONF_DIR/$file" "$CONF_DIR/${file%.bak}" || return 1
-  info "已启用：${file%.bak}"
+  local file="${1:-}" target
+  # Any ".conf.<suffix>" disabled entry may be re-enabled; strip only the final
+  # suffix so a dotted domain (api.conf.example.com) is never truncated.
+  [[ "$file" =~ ^(.+\.conf)\.[^.]+$ ]] || { error "只能启用停用后缀的站点（例如 .conf.bak）。"; return 1; }
+  target="${BASH_REMATCH[1]}"
+  [[ ! -e "$CONF_DIR/$target" ]] || { error "启用目标已存在：$target"; return 1; }
+  nx_conf_backend_guard_blocks "$file" && return 1
+  nx_transaction nx_move_conf "$CONF_DIR/$file" "$CONF_DIR/$target" || return 1
+  info "已启用：$target"
 }
 
 disable_conf() {
   local file="${1:-}"
   [[ "$file" == *.conf ]] || { error "只能停用 .conf 站点。"; return 1; }
+  [[ ! -e "$CONF_DIR/$file.bak" ]] || { error "停用目标已存在：$file.bak"; return 1; }
+  nx_conf_backend_guard_blocks "$file" && return 1
   nx_transaction nx_move_conf "$CONF_DIR/$file" "$CONF_DIR/$file.bak" || return 1
-  info "已停用：${file}"
+  info "已停用：$file"
+}
+
+# Protected sites may not change lifecycle state until their backend protection
+# is removed. Report that in Chinese before the transaction's English refusal
+# rolls the mutation back. Returns 0 when the operation is blocked.
+nx_conf_backend_guard_blocks() {
+  local file="$1" backend
+  [[ -d "${NX_BACKEND_STATE_DIR:-/var/lib/nginxx/backend-protection}" ]] || return 1
+  if ! backend="$(nx_backend_status "$CONF_DIR/$file" 2>/dev/null)"; then
+    error "无法确认 ${file} 的后端保护状态；操作已取消。"
+    return 0
+  fi
+  if [[ "$backend" == *'"sites": {'* && "$backend" != *'"sites": {}'* ]]; then
+    error "${file} 仍启用后端保护；请先在仅域名访问菜单中关闭保护，再继续。"
+    return 0
+  fi
+  return 1
 }
 
 delete_conf() {
