@@ -507,8 +507,15 @@ nx_template_valid_url() {
 
 # Shared structural queries and offset-preserving metadata/access edits.
 nx_conf_query() {
-  python3 - "$@" <<'PYCONF'
+  # Configurations are read and rewritten as UTF-8 with LF line endings
+  # regardless of the caller's locale: a non-UTF-8 or CRLF stdout would
+  # otherwise re-encode every write and change the published bytes.
+  PYTHONIOENCODING=utf-8 python3 - "$@" <<'PYCONF'
 import sys, re, ipaddress, os
+try:
+    sys.stdout.reconfigure(newline='\n')
+except (AttributeError, ValueError):
+    pass
 operation, filename, *params = sys.argv[1:]
 def fail(message): raise ValueError(message)
 def socket(value, inspect=False):
@@ -525,7 +532,9 @@ def socket(value, inspect=False):
     return ('[' + host + ']' if ':' in host else host) + ':' + str(int(number))
 def inspect(filename, query=operation):
     try:
-        text = open(filename, encoding='utf-8', newline='').read()
+        # utf-8-sig tolerates a BOM (Windows editors) instead of failing to
+        # recognize the first metadata comment and creating a duplicate later.
+        text = open(filename, encoding='utf-8-sig', newline='').read()
         tokens = []
         metadata = {}
         comments = []
@@ -1110,7 +1119,7 @@ def inspect(filename, query=operation):
             print(','.join(result))
         else: fail('unknown query')
     except (ValueError, OSError, UnicodeError, IndexError) as exc:
-        print('Config inspection refused: '+str(exc), file=sys.stderr)
+        print('Config inspection refused (' + filename + '): ' + str(exc), file=sys.stderr)
         if query == 'list' and not any(c in filename for c in '\t\r\n'):
             # Keep one row per file, including failed inspections, so selection
             # indexes never shift to a different configuration.
