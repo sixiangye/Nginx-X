@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REPO_URL="https://github.com/sixiangye/Nginx-X.git"
+# The manager this script installs requires Bash 4.4; refuse earlier versions
+# before touching the system.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  printf '[错误] 需要 Bash 4.4 或更高版本（当前 %s）。\n' "$BASH_VERSION" >&2
+  exit 1
+fi
+
+REPO_URL="https://github.com/Xiuyixx/Nginx-X.git"
 REPO_BRANCH="main"
 INSTALL_DIR="${INSTALL_DIR:-/opt/Nginx-X}"
 TARGET_BIN="${TARGET_BIN:-/usr/local/bin/nx}"
@@ -92,7 +99,10 @@ install_local() {
     return 1
   fi
   stage="$(${SUDO} mktemp "${TARGET_BIN}.stage.XXXXXX")" || { rm -f "$bundle"; return 1; }
-  if ! ${SUDO} install -m 0755 "$bundle" "$stage" || ! ${SUDO} mv -fT "$stage" "$TARGET_BIN"; then
+  # BusyBox mv has no -T; the target is a known file path, so a guarded
+  # two-argument replace is equivalent.
+  if ! ${SUDO} install -m 0755 "$bundle" "$stage" ||
+     ! { ${SUDO} mv -fT "$stage" "$TARGET_BIN" 2>/dev/null || ${SUDO} mv -f "$stage" "$TARGET_BIN"; }; then
     ${SUDO} rm -f "$stage"
     rm -f "$bundle"
     return 1
@@ -190,6 +200,7 @@ for arg in "$@"; do
   case "$arg" in
     --no-run) NO_RUN="1" ;;
     --help|-h) echo "Usage: install.sh [--no-run] (installs missing runtime tools; --no-run skips menu only)"; exit 0 ;;
+    *) echo "[ERROR] 未知参数：${arg}" >&2; echo "Usage: install.sh [--no-run]" >&2; exit 2 ;;
   esac
 done
 
