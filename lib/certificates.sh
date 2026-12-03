@@ -148,7 +148,7 @@ save_dns_conf() {
     printf 'DNS_PROVIDER=%q\n' "$provider" > "$tmp" || exit 1
     printf 'DNS_KEY1=%q\n' "$key1" >> "$tmp" || exit 1
     printf 'DNS_KEY2=%q\n' "$key2" >> "$tmp" || exit 1
-  ) || ! chmod 600 "$tmp" || ! mv -fT -- "$tmp" "$DNS_CONF"; then
+  ) || ! chmod 600 "$tmp" || ! nx_move_file "$tmp" "$DNS_CONF"; then
     rm -f -- "$tmp"
     error "DNS API 配置保存失败，原配置未更改。"
     return 1
@@ -218,7 +218,7 @@ setup_dns_api() {
   echo "5)  GoDaddy         (GD_Key + GD_Secret)"
   echo "6)  华为云          (HUAWEICLOUD_Username + HUAWEICLOUD_Password)"
   echo "7)  AWS Route53     (AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY)"
-  echo "8)  Google Cloud    (GCE_Project + GCE_ServiceAccountEmail)"
+  echo "8)  Google Cloud    (GCE_PROJECT + GCE_SERVICE_ACCOUNT 密钥文件路径)"
   read -rp "请选择（1-8）: " choice || return 10
 
   case "$choice" in
@@ -229,7 +229,7 @@ setup_dns_api() {
     5) provider="gd"; read_dns_secret key1 "GoDaddy API Key: " || return 10; read_dns_secret key2 "GoDaddy API Secret: " || return 10 ;;
     6) provider="hw"; read -rp "华为云 Username: " key1 || return 10; read_dns_secret key2 "华为云 Password: " || return 10 ;;
     7) provider="aws"; read -rp "AWS Access Key ID: " key1 || return 10; read_dns_secret key2 "AWS Secret Access Key: " || return 10 ;;
-    8) provider="google"; read -rp "GCE Project: " key1 || return 10; read -rp "Service Account Email: " key2 || return 10 ;;
+    8) provider="google"; read -rp "GCE Project: " key1 || return 10; read -rp "Service Account JSON 文件绝对路径: " key2 || return 10 ;;
     *) error "无效选择。"; return 1 ;;
   esac
   [[ -z "$key1" ]] && { error "API Key 不能为空。"; return 1; }
@@ -238,11 +238,15 @@ setup_dns_api() {
   save_dns_conf "$provider" "$key1" "${key2:-}" || return 1
 
   info "DNS API 配置完成（${provider}）。"
+  warn "提醒：acme.sh 的 DNS 插件会把部分凭据明文写入其账户目录（通常为 ~/.acme.sh/account.conf），请保护该目录权限。"
   if confirm "是否现在测试申请证书？"; then
     local test_domain
     read -rp "请输入测试域名: " test_domain || return 10
     if valid_domain "$test_domain"; then
       _issue_cert_dns "$test_domain"
+    else
+      error "测试域名不合法：${test_domain}"
+      return 1
     fi
   fi
 }
@@ -263,7 +267,7 @@ nx_acme_dns_command() (
     gd) export GD_Key="${DNS_KEY1}"; export GD_Secret="${DNS_KEY2}" ;;
     hw) export HUAWEICLOUD_Username="${DNS_KEY1}"; export HUAWEICLOUD_Password="${DNS_KEY2}" ;;
     aws) export AWS_ACCESS_KEY_ID="${DNS_KEY1}"; export AWS_SECRET_ACCESS_KEY="${DNS_KEY2}" ;;
-    google) export GCE_Project="${DNS_KEY1}"; export GCE_ServiceAccountEmail="${DNS_KEY2}" ;;
+    google) export GCE_PROJECT="${DNS_KEY1}"; export GCE_SERVICE_ACCOUNT="${DNS_KEY2}" ;;
     *) return 1 ;;
   esac
   exec "$HOME/.acme.sh/acme.sh" "$@"
@@ -424,7 +428,7 @@ _issue_cert_http() (
       if has_dns_config; then
         warn "HTTP-01 自检失败，是否改用 DNS-01 方式申请？"
         if confirm "使用 DNS-01 方式？"; then
-          _issue_cert_dns "$domain"
+          (exec {lease_fd}<&-; _issue_cert_dns "$domain")
           return $?
         fi
       fi
@@ -491,7 +495,7 @@ save_email() {
   if ! (
     umask 077
     printf 'ACME_EMAIL=%q\n' "$email" > "$tmp" || exit 1
-  ) || ! chmod 600 "$tmp" || ! mv -fT -- "$tmp" "$EMAIL_CONF"; then
+  ) || ! chmod 600 "$tmp" || ! nx_move_file "$tmp" "$EMAIL_CONF"; then
     rm -f -- "$tmp"
     error "邮箱配置保存失败，原配置未更改。"
     return 1
@@ -871,6 +875,10 @@ precheck_http01() {
   local dns_out
   dns_out="$(getent ahosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
   if [[ -z "$dns_out" ]]; then
+    # BusyBox getent has no "ahosts" database (OpenWrt may have no getent at all).
+    dns_out="$(getent hosts "$domain" 2>/dev/null | awk '{print $1}' | sort -u | tr '\n' ' ' || true)"
+  fi
+  if [[ -z "$dns_out" ]]; then
     error "自检失败：域名 ${domain} 未解析到任何 IP。"
     return 11
   fi
@@ -1027,10 +1035,13 @@ cert_list_menu() {
   fi
 
   local -a certs
-  local domain idx renew_status
-  mapfile -t certs < <(
-    "$HOME/.acme.sh/acme.sh" --list 2>/dev/null | awk 'NR>1 && NF>0 {print $1}'
-  )
+  local domain idx renew_status list_output
+  if ! list_output="$("$HOME/.acme.sh/acme.sh" --list 2>&1)"; then
+    error "读取证书列表失败：${list_output:-未知错误}"
+    pause
+    return 1
+  fi
+  mapfile -t certs < <(printf '%s\n' "$list_output" | awk 'NR>1 && NF>0 {print $1}')
 
   if [[ ${#certs[@]} -eq 0 ]]; then
     warn "当前未发现已签发证书。你可以先去 [2) 申请证书]。"
@@ -1098,7 +1109,9 @@ nx_acme_sync_routes() {
   for marker in "$CONF_DIR"/.nx-acme-*.state; do
     [[ -f "$marker" && ! -L "$marker" ]] || continue
     domain="${marker##*/.nx-acme-}"; domain="${domain%.state}"
-    valid_domain "$domain" || return 1
+    # A residual/renamed state file is not a site: report it and move on instead
+    # of failing every transaction through this fixed callback.
+    valid_domain "$domain" || { warn "忽略无法识别的 ACME 状态文件名：$marker"; continue; }
     helper="$CONF_DIR/acme-challenge-$domain.conf"
     if [[ -e "$helper" ]]; then
       nx_acme_helper_owned "$helper" "$domain" || { error "ACME helper 内容不受管：$helper"; return 1; }
@@ -1275,13 +1288,15 @@ restore_install() {
         as_account "rm -rf -- $(quote "$install_account_dir") && if test -e $(quote "$install_backup/account") || test -L $(quote "$install_backup/account"); then mv -- $(quote "$install_backup/account") $(quote "$install_account_dir"); fi" || { echo "ACME domain state backup retained: $install_backup" >&2; exit 1; }
       fi
       if (( manifest_existed )); then
-        mv -fT -- "$manifest_backup" "$manifest" || { echo "manifest backup retained: $manifest_backup" >&2; exit 1; }
+        nx_move_file "$manifest_backup" "$manifest" || { echo "manifest backup retained: $manifest_backup" >&2; exit 1; }
       else
         rm -f -- "$manifest" || exit 1
       fi
     fi
-    as_account "rm -rf -- $(quote "$install_backup")" || exit 1
-    rm -f -- "$manifest_backup" || exit 1
+    # Cleanup failures after a successful commit must not turn a live
+    # certificate deployment into a reported failure.
+    as_account "rm -rf -- $(quote "$install_backup")" || echo "deployment backup cleanup failed; retained: $install_backup" >&2
+    rm -f -- "$manifest_backup" || echo "manifest backup cleanup failed; retained: $manifest_backup" >&2
   fi
   exit "$rc"
 }
@@ -1395,13 +1410,13 @@ try:
         public=output(['openssl','x509','-in',stage+'/fullchain.pem','-pubkey','-noout'])
         pub=run(['openssl','pkey','-pubin','-outform','DER'],input=public,stdout=subprocess.PIPE).stdout
         if key!=pub: raise RuntimeError('certificate/private key mismatch')
-        run(['openssl','x509','-in',stage+'/fullchain.pem','-noout','-checkhost',domain],stdout=subprocess.DEVNULL)
-        # checkhost prints a mismatch with success on some OpenSSL versions.
-        import ssl as tls
-        cert=tls._ssl._test_decode_cert(stage+'/fullchain.pem')
-        names=[value for kind,value in cert.get('subjectAltName',()) if kind=='DNS']
+        # Parse SAN/CN ourselves: OpenSSL 1.0.2 (CentOS 7) has no -checkhost and
+        # ssl._ssl._test_decode_cert is a CPython private API.
+        cert_text=output(['openssl','x509','-in',stage+'/fullchain.pem','-noout','-text'])
+        names=re.findall(r'DNS:([^,\s]+)',cert_text)
         if not names:
-            names=[value for rdns in cert.get('subject',()) for kind,value in rdns if kind=='commonName']
+            m=re.search(r'Subject:.*?CN\s*=\s*([^,\n/]+)',cert_text)
+            if m: names=[m.group(1).strip()]
         def matches(name):
             name=name.lower(); host=domain.lower()
             return name==host or (name.startswith('*.') and host.count('.')==name.count('.') and host.endswith(name[1:]))
@@ -1478,7 +1493,7 @@ PYDISPATCHTARGET
   local dispatch_stage
   dispatch_stage="$(${SUDO} mktemp "${NX_ACME_DISPATCH}.stage.XXXXXX")" || { rm -f "$tmp"; return 1; }
   if ! ${SUDO} install -o root -g root -m 0700 "$tmp" "$dispatch_stage" ||
-     ! ${SUDO} mv -fT -- "$dispatch_stage" "$NX_ACME_DISPATCH"; then
+     ! nx_move_replace "$dispatch_stage" "$NX_ACME_DISPATCH"; then
     ${SUDO} rm -f -- "$dispatch_stage"
     rm -f "$tmp"
     return 1
