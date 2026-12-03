@@ -65,7 +65,12 @@ _nx_backend_engine() {
   # Paths are passed as data, never evaluated. Overrides are restricted inside
   # Python to a distinct network namespace (including read-only test fixtures).
   local held=0
-  if [[ ${NX_IN_TRANSACTION:-0} == 1 && $EUID == 0 ]]; then held=1; fi
+  if [[ ${NX_IN_TRANSACTION:-0} == 1 && $EUID == 0 ]]; then
+    # NX_IN_TRANSACTION is inherited from the environment; a forged value must
+    # fail closed instead of tripping over an undefined lock descriptor.
+    [[ -n "${lock_fd:-}" ]] || { error "内部错误：事务上下文缺少锁描述符，已拒绝后端保护操作。"; return 1; }
+    held=1
+  fi
   if (( held )); then
     # shellcheck disable=SC2154 # descriptor dynamically scoped by nx_transaction
     _nx_backend_python "$@" --held "$held" 9<&"$lock_fd"
@@ -379,11 +384,22 @@ def manager_check(systemctl):
             need(priority > -110 or c.get('type')=='filter' and priority == -300,
                  'foreign prerouting hook at/before protection priority')
 
-args=sys.argv[1:]; split=args.index('--context'); action=args[0]
-heldpos=args.index('--held'); held=args[heldpos+1]=='1'; operands=args[1:heldpos]
-conf,main,statepath,unitdir,test=args[split+1:]
-conf=pathlib.Path(conf); main=pathlib.Path(main); base=pathlib.Path(statepath); units=pathlib.Path(unitdir)
+args=sys.argv[1:]
 try:
+    # The wrapper appends "--context <5 values> --held <0|1>" after the
+    # operands. Parse that trailer from the end: an operand may legitimately be
+    # named like the flags (for example "--held.conf"), which args.index()
+    # would mis-split into an IndexError traceback.
+    need(len(args)>=9,'missing backend trailer')
+    heldpos=len(args)-2
+    need(args[heldpos]=='--held','missing --held trailer')
+    held=args[heldpos+1]=='1'
+    contextpos=heldpos-6
+    need(contextpos>=1 and args[contextpos]=='--context','missing --context trailer')
+    operands=args[1:contextpos]
+    action=args[0]
+    conf,main,statepath,unitdir,test=args[contextpos+1:heldpos]
+    conf=pathlib.Path(conf); main=pathlib.Path(main); base=pathlib.Path(statepath); units=pathlib.Path(unitdir)
     need(os.geteuid()==0,'root privileges required')
     need(action in ('enable','disable','status','guard','uninstall','checkpoint','restore'),'unknown backend action')
     overridden=(str(base)!='/var/lib/nginxx/backend-protection' or str(units)!='/etc/systemd/system')
