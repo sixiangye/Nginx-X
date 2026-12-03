@@ -1,0 +1,1925 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Bash 4.4 is the supported floor: set -u with empty arrays, namerefs and the
+# transaction/ACME code all rely on it. Fail early with one clear line instead
+# of an unexplained "unbound variable" deep inside a mutation.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  printf '[错误] 需要 Bash 4.4 或更高版本（当前 %s）。\n' "$BASH_VERSION" >&2
+  exit 1
+fi
+
+# ==============================
+# Nginx-X: Nginx 自动化管理脚本
+# 支持：Ubuntu / Debian / CentOS / Alpine / OpenWrt
+# ==============================
+
+# ---------- ANSI 颜色 ----------
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+BLUE='\033[0;34m'
+NC='\033[0m'
+
+# ---------- 全局变量 ----------
+APP_NAME="Nginx-X"
+APP_VERSION="3.4.26"
+# Alpine 的 nginx 把 server 配置放在 http.d，其他系统用 conf.d
+if [[ -d /etc/nginx/http.d ]]; then
+  CONF_DIR="/etc/nginx/http.d"
+else
+  CONF_DIR="/etc/nginx/conf.d"
+fi
+CONF_DIR="${NX_CONF_DIR:-$CONF_DIR}"
+SSL_DIR="${SSL_DIR:-/etc/nginx/ssl}"
+NGINX_MAIN_CONF="${NGINX_MAIN_CONF:-/etc/nginx/nginx.conf}"
+NX_ORIGINAL_ARGS=("$@")
+NX_RUNNING_SOURCE="$(readlink -f "${BASH_SOURCE[0]}")"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+STATE_DIR="${STATE_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/nginxx}"
+EMAIL_CONF="${STATE_DIR}/email.conf"
+# Read by the eagerly sourced certificate module and installed bundle.
+# shellcheck disable=SC2034
+DNS_CONF="${STATE_DIR}/dns.conf"
+DOMAIN_ONLY_STATE="${DOMAIN_ONLY_STATE:-$CONF_DIR/.nx-access-state}"
+REPO_URL="https://github.com/Xiuyixx/Nginx-X.git"
+REPO_BRANCH="main"
+REPO_INSTALL_DIR="${REPO_INSTALL_DIR:-/opt/Nginx-X}"
+
+SUDO=""
+if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+  SUDO="sudo"
+fi
+
+# Portable atomic replace for a file target. GNU mv -T (never treat the target
+# as a directory) is unavailable on BusyBox; once the target is proven not to
+# be a real directory, the two-argument form is equivalent. Callers pass file
+# paths only, so a directory target is a programming error, not a destination.
+# nx_move_file runs as the caller; nx_move_replace goes through ${SUDO}.
+nx_move_file() {
+  local src="$1" dst="$2"
+  [[ -e "$src" || -L "$src" ]] || { error "移动源不存在：${src}"; return 1; }
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    error "拒绝用文件覆盖目录：${dst}"
+    return 1
+  fi
+  if mv -fT -- "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  mv -f -- "$src" "$dst"
+}
+
+nx_move_replace() {
+  local src="$1" dst="$2"
+  [[ -e "$src" || -L "$src" ]] || { error "移动源不存在：${src}"; return 1; }
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    error "拒绝用文件覆盖目录：${dst}"
+    return 1
+  fi
+  if ${SUDO} mv -fT -- "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  ${SUDO} mv -f -- "$src" "$dst"
+}
+
+# ---------- 输出函数 ----------
+info() { echo -e "${GREEN}[成功]${NC} $*"; }
+warn() { echo -e "${YELLOW}[警告]${NC} $*"; }
+error() { echo -e "${RED}[错误]${NC} $*"; }
+note() { echo -e "${BLUE}[信息]${NC} $*"; }
+
+pause() {
+  echo
+  read -rp "按回车继续..." _ || return 0
+}
+
+cleanup_tmp_file() {
+  local f="${1:-}"
+  [[ -n "$f" && -f "$f" ]] && rm -f "$f"
+}
+
+confirm() {
+  local prompt="$1"
+  local ans
+  read -rp "${prompt} [y/N]: " ans || return 1
+  [[ "$ans" =~ ^[Yy]$ ]]
+}
+
+run_menu_action() {
+  # In long-running interactive shells, bash may cache command paths.
+  # After uninstalling packages (e.g. nginx), the cached path can point to a deleted binary.
+  # Refresh hash table before each menu action so check_cmd / execution are accurate.
+  hash -r 2>/dev/null || true
+  local rc=0
+  "$@" || rc=$?
+  if (( rc != 0 && rc != 10 )); then
+    warn "操作未完成，请查看上方错误信息。"
+  fi
+}
+
+# Status 10 means back/cancel/EOF, not an action error.
+# Consume it here so set -e never exits the parent menu. No persistent flags.
+run_menu_action_paused() {
+  local rc=0
+  hash -r 2>/dev/null || true
+  "$@" || rc=$?
+  [[ "$rc" != 10 ]] || return 0
+  if (( rc != 0 )); then warn "操作未完成，请查看上方错误信息。"; fi
+  pause
+}
+
+# Canonical decimal list indexes only; length guard prevents arithmetic wraparound.
+nx_menu_index() {
+  local value="$1" count="$2"
+  [[ "$value" =~ ^[1-9][0-9]*$ && ${#value} -le ${#count} ]] && (( value <= count ))
+}
+
+install_managed_file() {
+  ${SUDO} install -m 0644 "$1" "$2"
+}
+
+# ---------- 基础能力 ----------
+check_cmd() {
+  # Avoid false positives from bash's command hash cache (set -u friendly).
+  local p
+  p="$(command -v "$1" 2>/dev/null || true)"
+  [[ -n "$p" && -x "$p" ]]
+}
+
+# Called only by explicit lifecycle actions / main, never while sourcing modules.
+ensure_runtime_dependencies() {
+  local cmd pkg
+  local -a missing=()
+  for cmd in python3 curl openssl awk sed grep tar flock; do
+    check_cmd "$cmd" || missing+=("$cmd")
+  done
+  pkg="$(detect_pkg_mgr)"
+  if [[ ${#missing[@]} -gt 0 ]]; then
+    if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
+      if ! check_cmd sudo || ! sudo -v; then
+        error "补齐依赖需要 sudo 权限：${missing[*]}"; return 1
+      fi
+    fi
+    case "$pkg" in
+      apt) ${SUDO} apt-get update && ${SUDO} apt-get install -y python3 curl openssl gawk sed grep tar util-linux ;;
+      dnf|yum) ${SUDO} "$pkg" install -y python3 curl openssl gawk sed grep tar util-linux ;;
+      apk) ${SUDO} apk add python3 curl openssl gawk sed grep tar util-linux ;;
+      opkg) ${SUDO} opkg update && ${SUDO} opkg install python3 curl openssl-util gawk sed grep tar flock ;;
+      *) error "请先安装依赖：${missing[*]}"; return 1 ;;
+    esac || return 1
+    for cmd in "${missing[@]}"; do
+      check_cmd "$cmd" || { error "依赖仍不可用：$cmd"; return 1; }
+    done
+  fi
+  # nft/ss are optional backend-protection dependencies.  They must not make
+  # the ordinary manager, installer, diagnostics, or help path fail; the
+  # explicit backend-protection wizard installs/checks them after consent.
+  :
+}
+
+installed_script_target() {
+  local running
+  running="$(readlink -f "$NX_RUNNING_SOURCE")" || return 1
+  if [[ -z "${NX_INSTALLED_TARGET:-}" || "$running" != "$NX_INSTALLED_TARGET" ]]; then
+    error "当前文件不是已登记的安装入口；请用 install.sh 安装后再更新/卸载。" >&2
+    printf '恢复命令（确认仓库路径后执行）：env TARGET_BIN=%q bash %q --no-run\n' "$running" "$REPO_INSTALL_DIR/install.sh" >&2
+    return 1
+  fi
+  printf '%s\n' "$running"
+}
+
+require_nginx_installed() {
+  if ! check_cmd "${NX_NGINX_BIN:-nginx}"; then
+    error "未检测到 Nginx。请先到主菜单执行 [1) 安装升级] → [1) 安装升级 Nginx]。"
+    return 1
+  fi
+}
+
+run_safe() {
+  # 统一命令执行入口，便于后续扩展日志
+  "$@"
+}
+
+run_editor() {
+  local target="$1"
+  local editor_cmd
+  local -a editor_args
+
+  if [[ -n "${EDITOR:-}" ]]; then
+    editor_cmd="$EDITOR"
+  elif check_cmd nano; then
+    editor_cmd="nano"
+  else
+    editor_cmd="vi"
+  fi
+
+  read -r -a editor_args <<< "$editor_cmd"
+  [[ ${#editor_args[@]} -gt 0 ]] || return 1
+
+  if [[ -n "$SUDO" ]]; then
+    ${SUDO} "${editor_args[@]}" "$target"
+  else
+    "${editor_args[@]}" "$target"
+  fi
+}
+
+nginx_test() {
+  require_nginx_installed || return 1
+  ${SUDO} "${NX_NGINX_BIN:-nginx}" -t -c "$NGINX_MAIN_CONF" >/dev/null 2>&1
+}
+
+# Emit the same engine for the standalone certificate dispatcher.  This is
+# code, not a probe override: both callers must prove a new live generation.
+nx_nginx_reload_engine() {
+  cat <<'PYRELOAD'
+import glob, os, re, shlex, shutil, signal, stat, subprocess, sys, tempfile, time
+
+def nx_reload(binary='nginx', conf='/etc/nginx/nginx.conf', pidfile='', prefix='', driver='', timeout=8):
+    # A fresh private notice log is the configuration-generation witness.
+    # nginx -t only opens it; only a master running this newly parsed cycle
+    # emits "start worker processes" into it. Respawning old workers cannot.
+    timeout=float(timeout)
+    if not 0.2 <= timeout <= 60: raise RuntimeError('verification timeout must be 0.2..60 seconds')
+    binary=shutil.which(binary) or binary
+    conf=os.path.realpath(conf)
+    def run(argv):
+        return subprocess.run(argv, check=True, close_fds=True, timeout=30,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    version=run([binary,'-V']).stderr.decode()
+    options=shlex.split(version.split('configure arguments:',1)[-1])
+    def compiled(name, default=''):
+        return next((v.split('=',1)[1] for v in options if v.startswith('--'+name+'=')),default)
+    prefix=os.path.abspath(prefix or compiled('prefix','/usr/local/nginx'))
+    args=[binary,'-p',prefix,'-c',conf]
+    run(args+['-t'])
+    # nginx resolves relative include paths against the main config directory,
+    # and relative pid paths against its prefix. shlex punctuation runs must
+    # be split (e.g. "};"), while quoted arguments stay intact.
+    def directives(path, stack=()):
+        path=os.path.realpath(path)
+        if path in stack: raise RuntimeError('recursive nginx include')
+        lexer=shlex.shlex(open(path).read(),posix=True,punctuation_chars=';{}')
+        lexer.whitespace_split=True
+        tokens=[]
+        for token in lexer:
+            tokens.extend(list(token) if re.fullmatch(r'[;{}]+',token) else [token])
+        result=[]; depth=0; entry=[]
+        for token in tokens:
+            if token in (';','{','}'):
+                if entry:
+                    if entry[0]=='include' and token==';':
+                        if len(entry)!=2: raise RuntimeError('ambiguous include')
+                        pattern=entry[1]
+                        if not os.path.isabs(pattern): pattern=os.path.join(os.path.dirname(conf),pattern)
+                        for child in sorted(glob.glob(pattern)):
+                            result.extend((depth+d,words) for d,words in directives(child,stack+(path,)))
+                    else: result.append((depth,entry))
+                entry=[]
+                if token=='{': depth+=1
+                elif token=='}': depth-=1
+            else: entry.append(token)
+        return result
+    declarations=directives(conf)
+    found=[words[1] for depth,words in declarations if depth==0 and words[0]=='pid' and len(words)==2]
+    if len(found)>1: raise RuntimeError('ambiguous pid directive')
+    configured_pid=found[0] if found else compiled('pid-path','logs/nginx.pid')
+    configured_pid=os.path.realpath(os.path.join(prefix,configured_pid))
+    if pidfile and os.path.realpath(os.path.join(prefix,pidfile))!=configured_pid:
+        raise RuntimeError('explicit pid file disagrees with target configuration')
+    pidfile=configured_pid
+    def proc(pid):
+        base='/proc/'+str(pid)
+        fields=open(base+'/stat').read().rsplit(')',1)[1].split()
+        cmd=open(base+'/cmdline','rb').read().replace(b'\0',b' ').decode(errors='replace')
+        return str(pid)+':'+fields[19],int(fields[1]),fields[0],cmd
+    def snapshot():
+        try:
+            raw=open(pidfile).read().strip()
+            if not raw: return None
+            if not re.fullmatch(r'[1-9][0-9]*',raw): raise RuntimeError('invalid nginx pid file')
+            pid=int(raw); identity,_,state,cmd=proc(pid)
+            if state=='Z': return None
+            if not cmd.startswith('nginx: master process '): raise RuntimeError('pid is not an nginx master')
+            if not os.path.samefile('/proc/'+raw+'/exe',binary): raise RuntimeError('master binary mismatch')
+            argv=shlex.split(cmd[len('nginx: master process '):])
+            def option(name,default):
+                if name in argv: return argv[argv.index(name)+1]
+                return next((x[len(name):] for x in argv[1:] if x.startswith(name) and len(x)>len(name)),default)
+            actual_prefix=os.path.abspath(option('-p',compiled('prefix','/usr/local/nginx')))
+            actual_conf=os.path.realpath(os.path.join(actual_prefix,option('-c',compiled('conf-path','conf/nginx.conf'))))
+            if actual_conf!=conf or os.path.realpath(actual_prefix)!=os.path.realpath(prefix):
+                raise RuntimeError('master configuration/prefix mismatch')
+            # Command-line globals may override instance identity. Fail before
+            # signaling rather than silently interpreting a different pid.
+            if re.search(r'(?:^|\s)pid\s',option('-g','')):
+                raise RuntimeError('command-line pid directive is unsupported; use a configuration pid directive')
+            children=open(f'/proc/{pid}/task/{pid}/children').read().split()
+            workers=set()
+            for child in children:
+                try: wid,ppid,state,title=proc(int(child))
+                except (FileNotFoundError,ProcessLookupError): continue
+                if ppid==pid and state!='Z' and title.strip()=='nginx: worker process': workers.add(wid)
+            return identity,workers
+        except (FileNotFoundError,ProcessLookupError): return None
+    before=snapshot()
+    deadline=time.monotonic()+timeout
+    while before and not before[1] and time.monotonic()<deadline:
+        time.sleep(.05); before=snapshot()
+    if before and not before[1]: raise RuntimeError('master has no initialized active workers')
+    action='reload' if before else 'start'
+    old=set() if before is None else before[1]
+    original=open(conf,'rb').read(); original_stat=os.stat(conf)
+    # Existing transaction/dispatcher locks serialize callers. The marker is
+    # local to this invocation, with finally restoration covering both callers.
+    # No persistent include, public listener, or change to site configuration.
+    stage=tempfile.mkdtemp(prefix='nginxx-generation-')
+    log=stage+'/notice.log'; backup=stage+'/nginx.conf.original'
+    with open(backup,'wb') as stream: stream.write(original)
+    os.chmod(backup,0o600)
+    patched=original+b'\n# Nginx-X temporary private generation witness\nerror_log '+log.encode()+b' notice;\n'
+    changed=False; restored=False; activated=False
+    def interrupted(signum, frame):
+        raise RuntimeError('configuration verification interrupted by signal '+str(signum))
+    previous_handlers={sig:signal.getsignal(sig) for sig in (signal.SIGHUP,signal.SIGINT,signal.SIGTERM)}
+    for sig in previous_handlers: signal.signal(sig,interrupted)
+    def write_conf(content):
+        with open(conf,'r+b') as stream:
+            stream.seek(0); stream.write(content); stream.truncate(); stream.flush(); os.fsync(stream.fileno())
+    try:
+        changed=True; write_conf(patched)
+        run(args+['-t'])
+        # Snapshot after -t, before the requested action. Only the target
+        # master's complete fresh generation in this unique log is accepted.
+        offset=os.path.getsize(log)
+        if driver: run([driver,action])  # isolated regression seam only
+        elif before:
+            if snapshot() is None or snapshot()[0]!=before[0]: raise RuntimeError('master changed before signal')
+            os.kill(int(before[0].split(':',1)[0]),signal.SIGHUP)
+        else:
+            # Never operate a generic service belonging to another instance.
+            run(args)
+        deadline=time.monotonic()+timeout; stable=None; since=0
+        while time.monotonic()<deadline:
+            current=snapshot()
+            with open(log,'rb') as stream:
+                stream.seek(offset); lines=stream.read().decode(errors='replace').splitlines()
+            if current and (before is None or current[0]==before[0]):
+                master=current[0].split(':',1)[0]
+                records=[]
+                for line in lines:
+                    match=re.match(r'^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d \[notice\] '+master+r'#\d+: (.*)$',line)
+                    if match: records.append(match[1])
+                # Batch header is absent on ordinary SIGCHLD worker respawn.
+                generation=set(); batch=False
+                for record in records:
+                    if record=='start worker processes': generation=set(); batch=True
+                    elif batch:
+                        match=re.fullmatch(r'start worker process (\d+)',record)
+                        if match: generation.add(match[1])
+                active={wid.split(':',1)[0] for wid in current[1]}
+                if batch and active and active==generation and not (current[1]&old):
+                    evidence=(current[0],tuple(sorted(current[1])))
+                    if evidence!=stable: stable=evidence; since=time.monotonic()
+                    elif time.monotonic()-since>=.2:
+                        activated=True
+                        return action
+                else: stable=None
+            else: stable=None
+            time.sleep(.05)
+        raise RuntimeError('nginx runtime not proven: no matching fresh configuration-generation record and initialized workers')
+    finally:
+        if changed:
+            # Do not overwrite a concurrent external administrator's edit.
+            if open(conf,'rb').read()!=patched:
+                raise RuntimeError('main configuration changed concurrently; original retained: '+backup)
+            try:
+                write_conf(original)
+                os.utime(conf,ns=(original_stat.st_atime_ns,original_stat.st_mtime_ns))
+                restored=True
+            except OSError as exc:
+                raise RuntimeError('generation-marker restoration failed; original retained: '+backup) from exc
+        for sig, handler in previous_handlers.items(): signal.signal(sig,handler)
+        if not changed or restored:
+            # The running cycle retains this error_log path until its next
+            # reload. Keep it valid for log reopen (USR1); deleting it here
+            # would leave an orphaned FD and make reopen fail. No config bytes
+            # or credentials are retained after successful restoration.
+            if activated:
+                os.unlink(backup)
+                print('Nginx generation evidence retained until a later reload: '+log, file=sys.stderr)
+            else:
+                # A timeout can still have activated the generation; retain
+                # the log as evidence, but not the restored main-config copy.
+                os.unlink(backup)
+
+PYRELOAD
+}
+
+reload_nginx_safe() {
+  local engine
+  engine="$(nx_nginx_reload_engine)" || return 1
+  # Python closes inherited transaction/deployment descriptors before service
+  # commands. Existing callers additionally close their lock FDs in subshells.
+  if ! ${SUDO} python3 -c "$engine
+try:
+    nx_reload(*sys.argv[1:])
+except Exception as exc:
+    print('Nginx apply failed: '+str(exc), file=sys.stderr)
+    if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+        print(exc.stderr.decode(errors='replace'), file=sys.stderr)
+    sys.exit(1)
+" "${NX_NGINX_BIN:-nginx}" "$NGINX_MAIN_CONF" "${NX_NGINX_PID_FILE:-}" \
+    "${NX_NGINX_PREFIX:-}" '' "${NX_NGINX_VERIFY_TIMEOUT:-8}"; then
+    error '无法证明 Nginx 新配置已生效；操作失败，请检查重载/回滚结果。'
+    return 1
+  fi
+  info 'Nginx 已应用配置（私有配置代际记录及已初始化 worker 已验证）。'
+}
+
+ensure_dirs() {
+  ${SUDO} mkdir -p "$CONF_DIR" || return 1
+  ${SUDO} mkdir -p "$SSL_DIR"
+}
+
+# Follow the configuration include graph with Nginx's main-conf prefix for
+# relative paths. Only a direct http context may define the upgrade map.
+nx_websocket_plan() {
+  python3 - "$NGINX_MAIN_CONF" "$CONF_DIR/00-websocket-map.conf" "${1:-plan}" <<'PYWS'
+import fnmatch, glob, os, sys
+main, target = (os.path.abspath(p) for p in sys.argv[1:3])
+prefix=os.path.dirname(main)
+mode=sys.argv[3]
+cache={}; active=set(); maps=[]; target_contexts=[]; openings=[]
+def parse(path):
+    if path in cache: return cache[path]
+    with open(path, encoding='utf-8', newline='') as f: text=f.read()
+    tokens=[]; i=0
+    while i<len(text):
+        if text[i].isspace(): i+=1; continue
+        if text[i]=='#':
+            j=text.find('\n',i); i=len(text) if j<0 else j+1; continue
+        if text[i] in '{};':
+            tokens.append((text[i],True,i+1)); i+=1; continue
+        value=[]; quote=None
+        while i<len(text):
+            c=text[i]
+            if c=='\\':
+                if i+1>=len(text): raise ValueError('trailing escape')
+                following=text[i+1]
+                value.append({'t':'\t','r':'\r','n':'\n'}.get(following,following) if following in ('t','r','n',chr(92),chr(34),chr(39)) else '\\'+following)
+                i+=2; continue
+            if quote:
+                if c==quote: quote=None
+                else: value.append(c)
+                i+=1; continue
+            if c in "\"'": quote=c; i+=1; continue
+            if text.startswith('${',i):
+                j=text.find('}',i+2)
+                if j<0: raise ValueError('unterminated variable')
+                value.append(text[i:j+1]); i=j+1; continue
+            if c.isspace() or c in '{};#': break
+            value.append(c); i+=1
+        if quote: raise ValueError('unterminated quote')
+        tokens.append((''.join(value),False,i))
+    cursor=0
+    def block(nested=False):
+        nonlocal cursor
+        nodes=[]
+        while cursor<len(tokens):
+            if tokens[cursor][:2]==('}',True):
+                if not nested: raise ValueError('unexpected closing brace')
+                cursor+=1; return nodes
+            args=[]
+            while cursor<len(tokens) and not tokens[cursor][1]:
+                args.append(tokens[cursor][0]); cursor+=1
+            if not args or cursor==len(tokens): raise ValueError('incomplete directive')
+            delimiter,_,offset=tokens[cursor]; cursor+=1
+            if delimiter not in (';','{'): raise ValueError('invalid delimiter')
+            children=block(True) if delimiter=='{' else None
+            nodes.append((args,children,offset))
+        if nested: raise ValueError('unclosed block')
+        return nodes
+    cache[path]=(text,block())
+    return cache[path]
+def visit(path, context=()):
+    path=os.path.realpath(path)
+    if path in active: raise ValueError('include cycle: '+path)
+    active.add(path)
+    _,nodes=parse(path)
+    walk(nodes,path,context)
+    active.remove(path)
+def walk(nodes,path,context):
+    for args,children,offset in nodes:
+        if args[0]=='include' and children is None:
+            if len(args)!=2: raise ValueError('invalid include')
+            pattern=args[1]
+            if not os.path.isabs(pattern): pattern=os.path.join(prefix,pattern)
+            pattern=os.path.normpath(pattern)
+            # A proposed file must match an actual include, including when the
+            # glob is currently empty. Count every inclusion/context to avoid
+            # injecting a map twice or into server/root context.
+            if fnmatch.fnmatchcase(target,pattern): target_contexts.append(context)
+            matches=sorted(glob.glob(pattern)) if glob.has_magic(pattern) else [pattern]
+            for child in matches: visit(child,context)
+        if children is not None:
+            if context==('http',) and args==['map','$http_upgrade','$connection_upgrade']:
+                maps.append(path)
+            # Never create a second map defining this variable from another
+            # source: refuse that collision instead of changing custom policy.
+            elif context==('http',) and args[0]=='map' and len(args)==3 and args[2]=='$connection_upgrade':
+                raise ValueError('custom map already defines $connection_upgrade')
+            if not context and args==['http']: openings.append((path,offset))
+            walk(children,path,context+(args[0],))
+try:
+    visit(main)
+    if maps:
+        if len(maps)!=1: raise ValueError('duplicate upgrade maps')
+        state='map'
+    elif target_contexts==[('http',)] and not os.path.lexists(target): state='include'
+    else:
+        candidates=[offset for path,offset in openings if path==os.path.realpath(main)]
+        if len(candidates)!=1: raise ValueError('need exactly one http block in main configuration')
+        state='inject'
+    if mode=='render':
+        if state!='inject': raise ValueError('configuration changed while preparing map')
+        text=cache[os.path.realpath(main)][0]; offset=candidates[0]
+        addition='\n    # managed_by=Nginx-X\n    map $http_upgrade $connection_upgrade {\n        default upgrade;\n        "" close;\n    }\n'
+        sys.stdout.write(text[:offset]+addition+text[offset:])
+    else: print(state)
+except (OSError,ValueError,RecursionError) as exc:
+    print('WebSocket map: '+str(exc),file=sys.stderr)
+    sys.exit(1)
+PYWS
+}
+
+# 写入 WebSocket upgrade map，避免对普通 HTTP 请求发送固定 Connection: upgrade
+ensure_websocket_map() {
+  [[ -f "$NGINX_MAIN_CONF" ]] || return 0
+  local map_conf="${CONF_DIR}/00-websocket-map.conf"
+
+  # The same parser plans and renders edits; dry-run happens before the
+  # transaction so an existing custom map never causes a gratuitous reload.
+  local map_state
+  map_state="$(nx_websocket_plan)" || return 1
+  [[ "$map_state" == map ]] && return 0
+  local need_inject=0
+  [[ "$map_state" != include ]] && need_inject=1
+
+  # Decide whether disk changes are needed before acquiring a transaction.
+  if [[ "${NX_IN_TRANSACTION:-0}" != 1 ]]; then
+    nx_transaction true
+    return $?
+  fi
+
+  if [[ "$need_inject" -eq 1 ]]; then
+    # CONF_DIR is included at root level → inject map into nginx.conf http block
+    local tmp_nginx
+    tmp_nginx="$(mktemp /tmp/nginxx-map-XXXXXX)"
+    trap 'rm -f "${tmp_nginx:-}"' RETURN
+    if ! nx_websocket_plan render > "$tmp_nginx"; then
+      rm -f "$tmp_nginx"
+      return 1
+    fi
+
+    ${SUDO} tee "$NGINX_MAIN_CONF" < "$tmp_nginx" >/dev/null || return 1
+    rm -f "$tmp_nginx"
+    note "已准备 nginx.conf WebSocket map，等待事务校验。"
+    return 0
+  fi
+
+  # Standard: CONF_DIR is inside http block, map file is safe
+  if [[ ! -f "$map_conf" ]]; then
+    local tmp_map
+    tmp_map="$(mktemp /tmp/nginxx-map-conf-XXXXXX)"
+    cat > "$tmp_map" <<'EOF'
+# managed_by=Nginx-X
+# WebSocket upgrade map — included by all proxy configs via conf.d
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+EOF
+    if ! nx_write_conf "$tmp_map" "$map_conf"; then
+      rm -f "$tmp_map"
+      return 1
+    fi
+    rm -f "$tmp_map"
+    note "已准备 WebSocket map：${map_conf}，等待事务校验。"
+  fi
+}
+
+ensure_state_dir() {
+  mkdir -p "$STATE_DIR"
+}
+
+disable_default_conf_if_exists() {
+  local default_conf="${CONF_DIR}/default.conf"
+  local disabled_conf="${CONF_DIR}/default.conf.bak"
+
+  if [[ -L "$default_conf" && ! -f "$default_conf" ]] || [[ -e "$default_conf" && ! -f "$default_conf" ]]; then
+    error "默认配置不是可用普通文件，拒绝调整：$default_conf"
+    return 1
+  fi
+  if [[ -f "$default_conf" ]]; then
+    if [[ -e "$disabled_conf" || -L "$disabled_conf" ]]; then
+      error "默认配置备份已存在，拒绝覆盖：$disabled_conf"
+      return 1
+    fi
+    nx_move_replace "$default_conf" "$disabled_conf" || return 1
+    info "已自动停用默认配置：${default_conf} -> ${disabled_conf}"
+  fi
+}
+
+detect_os_id() {
+  if [[ -f /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    echo "${ID:-unknown}"
+  else
+    echo "unknown"
+  fi
+}
+
+# lsb_release is not guaranteed on minimal images; /etc/os-release carries the
+# same codename and is always present on the distributions we support.
+nx_os_codename() {
+  local codename=""
+  if check_cmd lsb_release; then
+    codename="$(lsb_release -cs 2>/dev/null || true)"
+    if [[ -n "$codename" ]]; then
+      printf '%s\n' "$codename"
+      return 0
+    fi
+  fi
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    codename="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+  fi
+  [[ -n "$codename" ]] || return 1
+  printf '%s\n' "$codename"
+}
+
+detect_pkg_mgr() {
+  if check_cmd apt-get; then
+    echo "apt"
+  elif check_cmd dnf; then
+    echo "dnf"
+  elif check_cmd yum; then
+    echo "yum"
+  elif check_cmd apk; then
+    echo "apk"
+  elif check_cmd opkg; then
+    echo "opkg"
+  else
+    echo "unknown"
+  fi
+}
+
+setup_chinese_locale() {
+  local pkg
+  pkg="$(detect_pkg_mgr)"
+
+  note "正在设置中文 locale 支持..."
+
+  case "$pkg" in
+    apt)
+      if ! ${SUDO} apt-get install -y locales; then
+        warn "locales 包安装失败，跳过中文 locale 设置。"
+        return 0
+      fi
+      if ${SUDO} locale-gen zh_CN.UTF-8 2>/dev/null; then
+        ${SUDO} update-locale LANG=zh_CN.UTF-8 2>/dev/null || true
+        info "中文 locale (zh_CN.UTF-8) 设置完成。"
+      else
+        warn "zh_CN.UTF-8 locale 生成失败。"
+      fi
+      ;;
+    dnf|yum)
+      if ${SUDO} "$pkg" install -y glibc-langpack-zh 2>/dev/null; then
+        info "中文语言包安装完成。"
+      elif ${SUDO} "$pkg" install -y glibc-common 2>/dev/null; then
+        info "中文语言包安装完成。"
+      else
+        warn "中文语言包安装失败。"
+        return 0
+      fi
+      if ${SUDO} localectl set-locale LANG=zh_CN.UTF-8 2>/dev/null; then
+        info "中文 locale (zh_CN.UTF-8) 设置完成。"
+      else
+        warn "locale 设置失败，请手动设置。"
+      fi
+      ;;
+    apk)
+      if ${SUDO} apk add musl-locales 2>/dev/null; then
+        info "musl-locales 安装完成。"
+        if [[ ! -f /etc/profile.d/locale.sh ]]; then
+          echo 'export LANG=zh_CN.UTF-8' | ${SUDO} tee /etc/profile.d/locale.sh >/dev/null
+          ${SUDO} chmod +x /etc/profile.d/locale.sh
+        fi
+        if ! grep -q "LANG=zh_CN.UTF-8" /etc/environment 2>/dev/null; then
+          echo 'LANG=zh_CN.UTF-8' | ${SUDO} tee -a /etc/environment >/dev/null
+        fi
+        export LANG=zh_CN.UTF-8
+        export LC_ALL=zh_CN.UTF-8
+        info "中文 locale (zh_CN.UTF-8) 设置完成。"
+      else
+        warn "musl-locales 安装失败，跳过中文 locale 设置。"
+      fi
+      ;;
+    opkg)
+      note "OpenWrt 环境，尝试安装中文语言包..."
+      ${SUDO} opkg install luci-i18n-base-zh-cn 2>/dev/null || warn "OpenWrt 中文语言包安装失败或已安装，可忽略。"
+      ;;
+    *)
+      warn "未知包管理器，跳过中文 locale 设置。"
+      ;;
+  esac
+}
+
+nginx_local_version() {
+  local bin="${NX_NGINX_BIN:-${NGINX_BIN:-nginx}}"
+  if ! check_cmd "$bin"; then
+    echo ""
+    return
+  fi
+  "$bin" -v 2>&1 | sed -E 's#^nginx version: nginx/##' || echo ""
+}
+
+nginx_latest_version_online() {
+  # 使用 Nginx 官网下载页中的 stable 区块获取最新稳定版版本号
+  # 说明：部分环境可能无法访问 nginx.org（网络/IPv6/DNS/证书链等）。
+  # 该函数失败时应返回空字符串，由上层决定回退策略。
+  local latest page version best=""
+
+  page="$(curl -fsSL --connect-timeout 4 --max-time 8 \
+    -A 'Nginx-X version-check' \
+    https://nginx.org/en/download.html 2>/dev/null || true)"
+
+  latest="$(printf '%s' "$page" | awk '
+    /Stable version/ {in_stable=1; next}
+    /(Mainline|Legacy) version/ {in_stable=0}
+    in_stable {
+      while (match($0, /nginx-[0-9]+\.[0-9]+\.[0-9]+/)) {
+        print substr($0, RSTART + 6, RLENGTH - 6)
+        $0 = substr($0, RSTART + RLENGTH)
+      }
+    }
+  ' || true)"
+
+  # Pick the maximum without sort -V (unavailable on some BusyBox builds).
+  while IFS= read -r version; do
+    [[ -n "$version" ]] || continue
+    if [[ -z "$best" ]] || version_gt "$version" "$best"; then best="$version"; fi
+  done <<< "$latest"
+  latest="$best"
+
+  echo "$latest"
+}
+
+curl_error_hint() {
+  # Translate common curl failures into short hints for end users.
+  # Input: curl exit code
+  local rc="${1:-0}"
+  case "$rc" in
+    6)  echo "DNS 解析失败（无法解析域名）" ;;
+    7)  echo "连接失败（可能被防火墙阻断或端口不可达）" ;;
+    28) echo "连接超时（网络不通或链路较慢）" ;;
+    35) echo "TLS 握手失败（证书链/协议问题）" ;;
+    52) echo "服务器无响应（连接被中断）" ;;
+    56) echo "网络接收失败（连接被重置）" ;;
+    *)  echo "未知错误（curl rc=${rc}）" ;;
+  esac
+}
+
+pkg_upgrade_error_hint() {
+  # Provide short, actionable hints for common package manager failures.
+  # Input: package manager name + output text
+  local pkg="${1:-}"
+  local out="${2:-}"
+
+  case "$pkg" in
+    apt)
+      if echo "$out" | grep -qiE 'Could not resolve|Temporary failure in name resolution'; then
+        echo "APT 网络/DNS 异常：请检查 DNS、网络连通性或是否被墙。"
+      elif echo "$out" | grep -qiE 'Could not get lock|Unable to acquire the dpkg frontend lock|dpkg was interrupted'; then
+        echo "APT 被锁或中断：可能有其它 apt/dpkg 进程在运行，或需要先执行 dpkg --configure -a。"
+      elif echo "$out" | grep -qiE 'Held broken packages|held packages'; then
+        echo "存在被 hold 的包：可尝试 apt-mark showhold 查看并处理，或手动解决依赖冲突。"
+      elif echo "$out" | grep -qiE 'Release file|The repository .* does not have a Release file'; then
+        echo "APT 源异常：可能源地址不对、系统版本不匹配或镜像不可用。"
+      else
+        echo "APT 升级失败：请检查上方输出（网络/源/依赖）。"
+      fi
+      ;;
+    yum|dnf)
+      if echo "$out" | grep -qiE 'Could not resolve host|Name or service not known'; then
+        echo "YUM/DNF 网络/DNS 异常：请检查 DNS、网络连通性。"
+      elif echo "$out" | grep -qiE 'repomd\.xml|Cannot download repodata|Failed to download metadata'; then
+        echo "YUM/DNF 元数据下载失败：可能仓库不可达或被拦截，稍后重试或更换源。"
+      elif echo "$out" | grep -qiE 'GPG key retrieval failed|Public key for|NOKEY|gpgcheck'; then
+        echo "YUM/DNF GPG 校验失败：请检查仓库 GPG key 是否可下载、系统时间是否正确。"
+      else
+        echo "YUM/DNF 升级失败：请检查上方输出（网络/源/GPG）。"
+      fi
+      ;;
+    apk)
+      if echo "$out" | grep -qiE 'temporary error|network error|unreachable|resolve'; then
+        echo "APK 网络/DNS 异常：请检查 DNS、网络连通性或更换镜像源。"
+      elif echo "$out" | grep -qiE 'unsatisfiable constraints'; then
+        echo "APK 依赖冲突：可能包版本不兼容，请尝试 apk update 后重试。"
+      else
+        echo "APK 升级失败：请检查上方输出（网络/源/依赖）。"
+      fi
+      ;;
+    opkg)
+      if echo "$out" | grep -qiE 'wget returned|download failed|signature check failed'; then
+        echo "OPKG 下载或签名失败：请检查网络、软件源或系统时间。"
+      else
+        echo "OPKG 升级失败：请检查上方输出（网络/源）。"
+      fi
+      ;;
+    *)
+      echo "升级失败：请检查上方输出。"
+      ;;
+  esac
+}
+
+escape_ere() {
+  printf '%s' "$1" | sed -e 's/[][\\.^$*+?(){}|/]/\\&/g'
+}
+
+version_gt() {
+  # 若 $1 > $2 返回 0。纯 Bash 实现：不依赖 sort -V（BusyBox 未必支持），
+  # 否则不可用时恒假会让 "支持某 nginx 版本" 的判断 fail-open。
+  local IFS=.
+  local -a a=() b=()
+  local i n x y
+  read -r -a a <<< "$1"
+  read -r -a b <<< "$2"
+  n=${#a[@]}
+  (( ${#b[@]} > n )) && n=${#b[@]}
+  for ((i = 0; i < n; i++)); do
+    x="${a[i]:-0}"
+    y="${b[i]:-0}"
+    [[ "$x" =~ ^[0-9]+$ ]] || x=0
+    [[ "$y" =~ ^[0-9]+$ ]] || y=0
+    (( 10#$x > 10#$y )) && return 0
+    (( 10#$x < 10#$y )) && return 1
+  done
+  return 1
+}
+
+# ---------- 功能1：安装与初始化 ----------
+install_nginx_official() {
+  local os_id pkg
+  os_id="$(detect_os_id)"
+  pkg="$(detect_pkg_mgr)"
+
+  ensure_runtime_dependencies || return 1
+  ensure_dirs || return 1
+
+  if check_cmd nginx; then
+    warn "检测到 Nginx 已安装，跳过安装步骤。"
+    info "已确保目录存在：${SSL_DIR}"
+    return 0
+  fi
+
+  # 仅在用户当前 locale 已为中文时才自动安装中文语言包；
+  # 避免在英文环境下强制引入不必要的依赖。
+  local _cur_locale="${LC_ALL:-${LANG:-}}"
+  if [[ "$_cur_locale" =~ ^zh([._-]|$) ]]; then
+    setup_chinese_locale
+  fi
+
+  note "开始安装依赖：curl wget socat cron"
+
+  case "$pkg" in
+    apt)
+      nx_install_repository_dependencies apt || return 1
+
+      nx_install_repository "$pkg" "$os_id" "$(nx_os_codename)" "" "" || return 1
+      ;;
+    dnf|yum)
+      if [[ "$os_id" != "centos" && "$os_id" != "rhel" && "$os_id" != "rocky" && "$os_id" != "almalinux" ]]; then
+        warn "当前系统 ID=$os_id，仍尝试按 RHEL 系列方式安装。"
+      fi
+      nx_install_repository_dependencies "$pkg" || return 1
+
+      local rpm_version
+      # shellcheck disable=SC1091
+      rpm_version="$(. /etc/os-release; printf '%s' "${VERSION_ID:-}")"
+      nx_install_repository "$pkg" "$os_id" "" "$rpm_version" "$(uname -m)" || return 1
+      ;;
+    apk)
+      if ! ${SUDO} apk add python3 curl wget socat dcron openssl; then
+        error "依赖安装失败。请检查网络连接、APK 源状态或稍后重试。"
+        return 1
+      fi
+
+      note "安装 Nginx..."
+      ${SUDO} apk add nginx nginx-mod-stream || {
+        error "Nginx 安装失败。请检查网络连接、APK 源状态或稍后重试。"
+        return 1
+      }
+      ;;
+    opkg)
+      if ! ${SUDO} opkg update; then
+        error "OPKG 索引刷新失败。请检查网络连接、软件源状态或稍后重试。"
+        return 1
+      fi
+      if ! ${SUDO} opkg install python3 curl wget socat cron nginx openssl-util; then
+        error "依赖和 Nginx 安装失败。请检查网络连接、软件源状态或稍后重试。"
+        return 1
+      fi
+      ;;
+    *)
+      error "不支持的包管理器，无法自动安装。"
+      return 1
+      ;;
+  esac
+
+  if check_cmd systemctl; then
+    ${SUDO} systemctl enable --now nginx || return 1
+    ${SUDO} systemctl enable --now cron 2>/dev/null || ${SUDO} systemctl enable --now crond 2>/dev/null || true
+  elif check_cmd rc-service; then
+    ${SUDO} rc-update add nginx default 2>/dev/null || true
+    ${SUDO} rc-service nginx start 2>/dev/null || return 1
+    ${SUDO} rc-update add dcron default 2>/dev/null || ${SUDO} rc-update add crond default 2>/dev/null || true
+    ${SUDO} rc-service dcron start 2>/dev/null || ${SUDO} rc-service crond start 2>/dev/null || true
+  fi
+
+  # Packages and service enable/start are not rollbackable. Snapshot only the
+  # default-site adjustment, after detecting the package's actual include dir.
+  if [[ -z ${NX_CONF_DIR+x} && -d /etc/nginx/http.d ]]; then
+    if [[ "$DOMAIN_ONLY_STATE" == "$CONF_DIR/.nx-access-state" ]]; then
+      DOMAIN_ONLY_STATE="/etc/nginx/http.d/.nx-access-state"
+    fi
+    CONF_DIR="/etc/nginx/http.d"
+    ensure_dirs || return 1
+  fi
+  local default_snapshot default_present=0
+  default_snapshot="$(mktemp -d)" || return 1
+  if [[ -e "$CONF_DIR/default.conf" || -L "$CONF_DIR/default.conf" ]]; then
+    ${SUDO} cp -a "$CONF_DIR/default.conf" "$default_snapshot/default.conf" || { rmdir "$default_snapshot"; return 1; }
+    default_present=1
+  fi
+  if ! disable_default_conf_if_exists; then
+    ${SUDO} rm -rf "$default_snapshot"
+    return 1
+  fi
+  if ! reload_nginx_safe; then
+    if [[ "$default_present" == 1 ]]; then
+      if ! ${SUDO} cp -a "$default_snapshot/default.conf" "$CONF_DIR/default.conf"; then
+        error "默认配置恢复失败；保留快照：$default_snapshot"
+        return 1
+      fi
+      ${SUDO} rm -f "$CONF_DIR/default.conf.bak" || { error "备份清理失败；快照：$default_snapshot"; return 1; }
+      reload_nginx_safe || warn "默认配置已恢复，但恢复后的校验/重载失败，请人工检查。"
+    fi
+    ${SUDO} rm -rf "$default_snapshot"
+    warn "安装后的配置应用失败；软件包安装及服务启用不能整体回滚。"
+    return 1
+  fi
+  ${SUDO} rm -rf "$default_snapshot"
+
+  # 自动安装 acme.sh
+  note "安装 acme.sh 证书工具..."
+  ensure_acme_installed || warn "acme.sh 安装失败，可稍后在证书管理中手动安装。"
+
+  info "Nginx 与依赖安装完成。"
+  info "已创建证书目录：${SSL_DIR}"
+}
+
+# ---------- 功能2：智能版本升级 ----------
+upgrade_nginx_smart() {
+  if ! check_cmd nginx; then
+    warn "Nginx 尚未安装，请先执行安装。"
+    return 1
+  fi
+
+  local local_ver latest_ver backup_dir pkg
+  local_ver="$(nginx_local_version)"
+
+  # 仅在检测到 nginx 官方源时，才按官网版本做对比，避免 Debian/Ubuntu 默认源误判
+  local using_official_repo="0"
+  if nx_using_official_repository; then
+    using_official_repo="1"
+  fi
+
+  if [[ "$using_official_repo" == "1" ]]; then
+    latest_ver="$(nginx_latest_version_online)"
+  else
+    latest_ver=""
+  fi
+
+  note "本地版本：${local_ver}"
+  if [[ "$using_official_repo" == "1" ]]; then
+    if [[ -z "$latest_ver" ]]; then
+      # Try a quick curl probe to classify failure (best-effort)
+      local probe_rc=0
+      curl -fsSL --connect-timeout 4 --max-time 8 -A 'Nginx-X version-check' https://nginx.org/en/download.html >/dev/null 2>&1 || probe_rc=$?
+      warn "无法获取官方最新版本（nginx.org 访问失败或解析失败：$(curl_error_hint "$probe_rc")），将改为直接通过包管理器检查并尝试升级。"
+      using_official_repo="0"
+    else
+      note "官方最新：${latest_ver}"
+
+      if ! version_gt "$latest_ver" "$local_ver"; then
+        info "当前已是最新版本，无需升级。"
+        return 0
+      fi
+    fi
+  fi
+  if [[ "$using_official_repo" != "1" ]]; then
+    warn "当前未检测到或无法使用 nginx 官方源（nginx.org），将按系统仓库执行升级检查。"
+    note "将执行包管理器升级检查（无新版本不会升级）。"
+  fi
+
+  backup_dir="/etc/nginx-backup-$(date +%F-%H%M%S)"
+  note "检测到可升级版本，先备份配置到：${backup_dir}"
+  if ! ${SUDO} cp -a /etc/nginx "$backup_dir"; then
+    error "配置备份失败，已取消升级。"
+    return 1
+  fi
+
+  pkg="$(detect_pkg_mgr)"
+  case "$pkg" in
+    apt)
+      note "将执行：apt-get install -y --only-upgrade nginx"
+      ;;
+    dnf|yum)
+      note "将执行：${pkg} update -y nginx"
+      ;;
+    apk)
+      note "将执行：apk upgrade nginx"
+      ;;
+    opkg)
+      note "将执行：opkg upgrade nginx"
+      ;;
+  esac
+  case "$pkg" in
+    apt)
+      local apt_out=""
+      if ! ${SUDO} apt-get update; then
+        error "APT 索引刷新失败。"
+        return 1
+      fi
+      apt_out="$(${SUDO} apt-get install -y --only-upgrade nginx 2>&1)" || {
+        error "APT 升级失败。"
+        warn "$(pkg_upgrade_error_hint apt "$apt_out")"
+        echo "$apt_out"
+        return 1
+      }
+      ;;
+    dnf|yum)
+      local pm_out=""
+      pm_out="$(${SUDO} "$pkg" update -y nginx 2>&1)" || {
+        error "${pkg} 升级失败。"
+        warn "$(pkg_upgrade_error_hint "$pkg" "$pm_out")"
+        echo "$pm_out"
+        return 1
+      }
+      ;;
+    apk)
+      local apk_out=""
+      if ! ${SUDO} apk update; then
+        error "APK 索引刷新失败。"
+        return 1
+      fi
+      apk_out="$(${SUDO} apk upgrade nginx 2>&1)" || {
+        error "APK 升级失败。"
+        warn "$(pkg_upgrade_error_hint apk "$apk_out")"
+        echo "$apk_out"
+        return 1
+      }
+      ;;
+    opkg)
+      local opkg_out=""
+      if ! ${SUDO} opkg update; then
+        error "OPKG 索引刷新失败。"
+        return 1
+      fi
+      opkg_out="$(${SUDO} opkg upgrade nginx 2>&1)" || {
+        error "OPKG 升级失败。"
+        warn "$(pkg_upgrade_error_hint opkg "$opkg_out")"
+        echo "$opkg_out"
+        return 1
+      }
+      ;;
+    *)
+      error "不支持的包管理器，无法自动升级。"
+      return 1
+      ;;
+  esac
+
+  if nginx_test; then
+    reload_nginx_safe || return 1
+    info "Nginx 已平滑升级完成。"
+  else
+    error "升级后配置校验失败，请检查。备份目录：${backup_dir}"
+    ${SUDO} "${NX_NGINX_BIN:-${NGINX_BIN:-nginx}}" -t || true
+    return 1
+  fi
+}
+
+# ---------- 功能1：安装升级 Nginx ----------
+install_or_upgrade_nginx() {
+  ensure_runtime_dependencies || return 1
+  # 未安装时先安装；已安装时走智能升级逻辑
+  if ! check_cmd nginx; then
+    install_nginx_official || return 1
+    auto_import_after_install
+  else
+    upgrade_nginx_smart
+  fi
+}
+
+install_upgrade_menu() {
+  local choice
+  # 11 requests a clean main-loop exit after EOF or a non-interactive update.
+  while true; do
+    clear
+    echo "========== 安装升级 =========="
+    echo "1) 安装升级 Nginx"
+    echo "2) 更新脚本"
+    echo "0) 返回上级"
+    echo "=============================="
+    read -rp "请选择（0-2）: " choice || return 11
+
+    case "$choice" in
+      1)
+        echo "安装升级 Nginx：检查依赖并安装或升级 Nginx，完成后校验配置。"
+        run_menu_action install_or_upgrade_nginx
+        pause
+        ;;
+      2)
+        echo "更新脚本：核对远端并更新脚本及完整 bundle；不会安装或升级 Nginx。"
+        NX_UPDATE_HUP=0
+        NX_IN_MENU=1 run_menu_action update_script
+        [[ "${NX_UPDATE_HUP:-0}" != 1 ]] || return 129
+        [[ -t 0 && -t 1 ]] || return 11
+        pause
+        ;;
+      0) return 0 ;;
+      *) warn "无效输入，请输入 0-2 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+# ---------- 反向代理配置通用 ----------
+valid_domain() {
+  local d="$1"
+  # NOTE: local IFS is scoped to this function and restored on return
+  local IFS=.
+  local -a labels
+  local label
+
+  [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]] || return 1
+  [[ "$d" == *.* ]] || return 1
+  [[ "$d" != .* && "$d" != *. && "$d" != *..* ]] || return 1
+
+  read -r -a labels <<< "$d"
+  [[ ${#labels[@]} -ge 2 ]] || return 1
+
+  for label in "${labels[@]}"; do
+    [[ -n "$label" ]] || return 1
+    [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+  done
+
+  [[ "${labels[${#labels[@]}-1]}" =~ ^[A-Za-z]{2,63}$ ]]
+}
+
+valid_ipv4_host() {
+  local ip="$1"
+  # NOTE: local IFS is scoped to this function and restored on return
+  local IFS=.
+  local -a octets
+
+  [[ "$ip" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || return 1
+  read -r -a octets <<< "$ip"
+  [[ ${#octets[@]} -eq 4 ]] || return 1
+
+  local octet
+  for octet in "${octets[@]}"; do
+    # Keep input canonical and force base-10 arithmetic.  Bash treats a
+    # leading zero as octal, so values such as 08 used to emit an arithmetic
+    # error while oversized values could wrap and pass the range check.
+    [[ "$octet" =~ ^(0|[1-9][0-9]{0,2})$ ]] || return 1
+    (( 10#$octet <= 255 )) || return 1
+  done
+}
+
+valid_server_name_input() {
+  local v="$1"
+  valid_domain "$v" || valid_ipv4_host "$v"
+}
+
+valid_port() {
+  local p="$1"
+  # Accept only canonical decimal input and bound the width before using
+  # Bash arithmetic; this avoids octal interpretation and integer overflow.
+  [[ "$p" =~ ^[1-9][0-9]{0,4}$ ]] && (( 10#$p <= 65535 ))
+}
+
+valid_url() {
+  # 验证 URL 格式并拒绝可能注入 nginx 配置的危险字符
+  local url="$1"
+  [[ "$url" =~ ^https?:// ]] || return 1
+  [[ ${#url} -gt 2048 ]] && return 1
+  [[ "$url" =~ [[:space:]] ]] && return 1
+  [[ "$url" == *$'\n'* || "$url" == *$'\r'* ]] && return 1
+  [[ "$url" == *'{'* ]] && return 1
+  [[ "$url" == *'}'* ]] && return 1
+  [[ "$url" == *\\* ]] && return 1
+  [[ "$url" == *';'* ]] && return 1
+  [[ "$url" == *"'"* ]] && return 1
+  [[ "$url" == *'`'* ]] && return 1
+  [[ "$url" == *'$'* ]] && return 1
+  # "|" joins/splits the multi-upstream list: a single URL must never contain
+  # it. Userinfo (@) and quotes are unsupported and would be mis-parsed.
+  [[ "$url" == *'|'* ]] && return 1
+  [[ "$url" == *'@'* ]] && return 1
+  [[ "$url" == *'"'* ]] && return 1
+  return 0
+}
+
+is_port_used_os() {
+  local p="$1"
+  if check_cmd ss; then
+    ss -lnt 2>/dev/null | awk -v p=":${p}" 'NR>1 && $4 ~ p "$" {found=1} END {exit !found}'
+  elif check_cmd netstat; then
+    netstat -lnt 2>/dev/null | awk -v p=":${p}" 'NR>2 && $4 ~ p "$" {found=1} END {exit !found}'
+  else
+    return 1
+  fi
+}
+
+# 通用「本机 TCP 监听」检测：ss → netstat → /proc/net/tcp 兜底（BusyBox 兼容）
+nginx_port_listening() {
+  local p="$1"
+  if check_cmd ss; then
+    if ss -lnt 2>/dev/null | awk 'NR>1{print $4}' | grep -qE "(^|:)${p}$"; then
+      return 0
+    fi
+  elif check_cmd netstat; then
+    if netstat -lnt 2>/dev/null | awk 'NR>2{print $4}' | grep -qE "(^|:)${p}$"; then
+      return 0
+    fi
+  fi
+  # 兜底：直接解析 /proc/net/tcp 与 tcp6（本地地址列为十六进制，如 00000000:0050），
+  # 只认 LISTEN 状态（0A），避免把 TIME_WAIT/已建立连接误判为监听。
+  local hex file
+  hex="$(printf '%04X' "$p")"
+  for file in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r "$file" ]] || continue
+    awk -v hex="$hex" 'NR > 1 { split($2, a, ":"); if (toupper(a[2]) == hex && $4 == "0A") { found = 1 } } END { exit !found }' "$file" && return 0
+  done
+  return 1
+}
+
+port_has_ssl_listener() {
+  local p="$1" file ports
+  for file in "$CONF_DIR"/*.conf; do
+    [[ -f "$file" ]] || continue
+    ports="$(nx_conf_query tls-ports "$file")" || return 2
+    if grep -qxF "$p" <<< "$ports"; then return 0; fi
+  done
+  return 1
+}
+
+conf_target_path() {
+  local domain="$1"
+  local listen_port="$2"
+  echo "${CONF_DIR}/${domain}-${listen_port}.conf"
+}
+
+# Structural query helpers are loaded eagerly from lib/templates.sh.
+
+
+conf_meta_get() { nx_conf_query meta "$1" "$2"; }
+extract_proxy_pass() { nx_conf_query proxy "$1"; }
+
+url_explicit_port() {
+  local url="${1%%\?*}"
+  url="${url%%#*}"
+  printf '%s\n' "$url" | sed -nE 's#^https?://(\[[^]]+\]|[^/:]+):([0-9]+)(/.*)?$#\2#p'
+}
+
+list_confs_by_meta_domain() {
+  local domain="$1"
+  awk -v d="$domain" '
+    FNR == 1 {
+      if (NR > 1 && found) print previous_file
+      previous_file=FILENAME
+      found=0
+    }
+    $0 == "# domain=" d {found=1}
+    END {if (found) print FILENAME}
+  ' "${CONF_DIR}"/*.conf 2>/dev/null || true
+}
+
+mark_conf_manual_edited() {
+  local conf_file="$1"
+  local tmp
+
+  grep -q '^# edited=true$' "$conf_file" 2>/dev/null && return 0
+
+  tmp="$(mktemp /tmp/nginxx-edited-XXXXXX)"
+  {
+    echo "# edited=true"
+    cat "$conf_file"
+  } > "$tmp"
+  install_managed_file "$tmp" "$conf_file" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+
+conf_server_block_count() {
+  nx_conf_query count "$1"
+}
+
+conf_has_custom_locations() {
+  # Preserve the historical predicate, but inspect scope and values rather
+  # than matching line prefixes (compact/nested locations are significant).
+  ! conf_safe_for_template_rebuild "$1"
+}
+
+conf_safe_for_template_rebuild() (
+  local conf_file="$1" stage meta domain port backend tls mode value
+  local strict=0 defaults="" ipv6=0
+  stage="$(mktemp -d /tmp/nginxx-template-check-XXXXXXXX)" || return 1
+  # shellcheck disable=SC2064
+  trap "rm -rf -- $(printf '%q' "$stage")" EXIT
+  for value in imported edited; do
+    meta="$(conf_meta_get "$conf_file" "$value")" || return 1
+    [[ "$meta" != true ]] || return 1
+  done
+  nx_conf_query home-strip "$conf_file" > "$stage/home" || return 1
+  meta="$(nx_conf_query summary "$stage/home")" || return 1
+  IFS='|' read -r domain port backend tls mode <<< "$meta"
+  valid_server_name_input "$domain" && valid_port "$port" || return 1
+
+  cp "$stage/home" "$stage/plain" || return 1
+  nx_conf_query strip-access "$stage/plain" > "$stage/clean" || return 1
+  grep -q '^ *# nx-access-begin$' "$stage/home" && strict=1
+  defaults="$(conf_meta_get "$stage/home" access_default)" || return 1
+  grep -qE 'listen[[:space:]]+\[::\]:' "$stage/clean" && ipv6=1
+  # Called indirectly by both renderers; retain the existing listener family.
+  # shellcheck disable=SC2317
+  ipv6_available() { [[ "$ipv6" == 1 ]]; }
+
+  mode="$(conf_meta_get "$stage/clean" mode)" || return 1
+  if [[ "$mode" == external ]]; then
+    local upstream external_mode stream streams source_url referer upstream_tls_verify upstream_ca_file
+    upstream="$(conf_meta_get "$stage/clean" upstream_url)" || return 1
+    external_mode="$(conf_meta_get "$stage/clean" external_mode)" || return 1
+    external_mode="${external_mode:-normal}"
+    case "$external_mode" in normal|streaming|media|emby_http|emby_https|emby_lily) ;; *) return 1 ;; esac
+    stream="$(conf_meta_get "$stage/clean" stream_upstream_url)" || return 1
+    streams="$(conf_meta_get "$stage/clean" stream_upstream_urls)" || return 1
+    source_url="$(conf_meta_get "$stage/clean" source_site_url)" || return 1
+    referer="$(conf_meta_get "$stage/clean" referer_url)" || return 1
+    upstream_tls_verify="$(conf_meta_get "$stage/clean" upstream_tls_verify)" || return 1
+    upstream_ca_file="$(conf_meta_get "$stage/clean" upstream_ca_file)" || return 1
+    local secure=0
+    [[ "$tls" != true ]] || secure=1
+    build_external_proxy_conf "$domain" "$port" "$upstream" "$external_mode" "$stage/reference" "$secure" "$stream" "$source_url" "$referer" "$streams" "${upstream_tls_verify:-on}" "$upstream_ca_file" || return 1
+  elif [[ -z "$mode" ]]; then
+    local backend_port proxy_mode
+    backend_port="$(conf_meta_get "$stage/clean" backend_port)" || return 1
+    if [[ -z "$backend_port" && "$backend" =~ ^http://127\.0\.0\.1:([0-9]+)$ ]]; then backend_port="${BASH_REMATCH[1]}"; fi
+    valid_port "$backend_port" || return 1
+    proxy_mode="$(conf_meta_get "$stage/clean" proxy_mode)" || return 1
+    build_proxy_conf "$domain" "$port" "$backend_port" "$stage/reference" "${proxy_mode:-normal}" || return 1
+  else
+    return 1
+  fi
+
+  nx_access_parse "$stage/home" transform "$strict" "$defaults" > "$stage/guards" || return 1
+  nx_conf_query template-safe "$stage/clean" "$stage/reference" "$stage/home" "$stage/guards" >/dev/null
+)
+
+require_template_rebuild_safe() {
+  local conf_file="$1"
+  local action_name="$2"
+
+  if conf_safe_for_template_rebuild "$conf_file"; then
+    return 0
+  fi
+
+  warn "已阻止${action_name}：该配置可能是导入/手工编辑/复杂配置。"
+  warn "此操作会按模板重建整份配置，可能删除自定义 location、header、rewrite、鉴权等规则。"
+  warn "请使用 '编辑' 手动调整，或先拆分/整理为 Nginx-X 原生生成的单站点配置。"
+  return 1
+}
+
+cert_referenced_confs() {
+  local domain="$1"
+  grep -R -l -F "${SSL_DIR}/${domain}/" \
+    "${CONF_DIR}"/*.conf "${CONF_DIR}"/*.conf.* 2>/dev/null || true
+}
+
+url_host() {
+  local url="$1"
+
+  # Extract host part from URL, including IPv6-in-brackets.
+  # Examples:
+  #   http://example.com:8080/path   -> example.com
+  #   https://1.2.3.4/path           -> 1.2.3.4
+  #   http://[2001:db8::1]:8080/     -> 2001:db8::1
+  url="${url#*://}"
+  url="${url%%/*}" # authority
+  url="${url%%\?*}"
+  url="${url%%#*}"
+  # Userinfo (user:pass@) is rejected by valid_url; strip it defensively so a
+  # stray value can never be reported as the host.
+  url="${url##*@}"
+
+  if [[ "$url" == \[*\]* ]]; then
+    # If no port, authority may look like: [2001:db8::1]
+    # If with port: [2001:db8::1]:8080
+    url="${url#[}"
+    url="${url%%]*}"
+    echo "$url"
+    return 0
+  fi
+
+  url="${url%%:*}"
+  echo "$url"
+}
+
+url_tls_name() {
+  local host
+  host="$(url_host "$1")" || return 1
+  # Nginx suppresses SNI for IPv4 and bracketed IPv6 literals; a naked IPv6
+  # name would instead be sent as an invalid DNS SNI value.
+  if [[ "$host" == *:* ]]; then printf '[%s]\n' "$host"; else printf '%s\n' "$host"; fi
+}
+
+ipv6_available() {
+  # Best-effort detection: kernel IPv6 enabled and has at least one interface entry.
+  [[ -f /proc/net/if_inet6 ]] || return 1
+  [[ "$(cat /proc/sys/net/ipv6/conf/all/disable_ipv6 2>/dev/null || echo 1)" == "0" ]] || return 1
+  return 0
+}
+
+nginx_listen_ipv6_line() {
+  # Print an additional IPv6 listen line for a given port, if IPv6 is available.
+  # Usage: nginx_listen_ipv6_line 80 ""  -> "    listen [::]:80;"
+  #        nginx_listen_ipv6_line 443 "ssl http2" -> "    listen [::]:443 ssl http2;"
+  local p="$1"
+  local flags="${2:-}"
+
+  if ipv6_available; then
+    if [[ -n "$flags" ]]; then
+      echo "    listen [::]:${p} ${flags};"
+    else
+      echo "    listen [::]:${p};"
+    fi
+  fi
+}
+
+url_scheme() {
+  local url="$1"
+  echo "$url" | sed -E 's#^([a-zA-Z][a-zA-Z0-9+.-]*)://.*#\1#'
+}
+
+default_referer_from_url() {
+  local base="$1"
+  base="${base%%\?*}"
+  base="${base%%#*}"
+  base="${base%/}"
+  echo "${base}/web/index.html"
+}
+
+trim_spaces() {
+  local v="$1"
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
+  echo "$v"
+}
+
+normalize_url_list() {
+  local raw="$1"
+  local -a parts
+  local part out=""
+
+  IFS=',' read -r -a parts <<< "$raw"
+  for part in "${parts[@]}"; do
+    part="$(trim_spaces "$part")"
+    [[ -z "$part" ]] && continue
+    if ! valid_url "$part"; then
+      return 1
+    fi
+    out+="${out:+|}${part}"
+  done
+
+  [[ -n "$out" ]] || return 1
+  echo "$out"
+}
+
+stream_urls_to_array() {
+  local raw="$1"
+  local -n _out="$2"
+
+  _out=()
+  [[ -z "$raw" ]] && return 0
+  IFS='|' read -r -a _out <<< "$raw"
+}
+
+external_mode_name() {
+  case "$1" in
+    normal) echo "标准模式" ;;
+    streaming) echo "流式反代" ;;
+    media) echo "Stream 模式" ;;
+    emby_http) echo "Emby 分离 HTTP 推流" ;;
+    emby_https) echo "Emby 分离 HTTPS 推流" ;;
+    emby_lily) echo "LilyEmby 方案（访问/推流分离）" ;;
+    *) echo "$1" ;;
+  esac
+}
+
+select_external_mode() {
+  local current="${1:-normal}"
+  local scope="${2:-external}"
+  local choice="" input_mode=""
+
+  echo "请选择反代模式：" >&2
+  echo "1) 标准模式" >&2
+  if [[ "$scope" == "external" ]]; then
+    echo "2) Stream 模式（Emby/Jellyfin）" >&2
+    echo "3) Emby 分离 HTTP 推流" >&2
+    echo "4) Emby 分离 HTTPS 推流" >&2
+    echo "5) LilyEmby 方案（访问/推流分离）" >&2
+    echo "6) 流式反代（AI API / SSE）" >&2
+  else
+    echo "2) 流式反代（AI API / SSE）" >&2
+  fi
+
+  case "$current" in
+    normal) choice="1" ;;
+    streaming) choice="6" ;;
+    media) choice="2" ;;
+    emby_http) choice="3" ;;
+    emby_https) choice="4" ;;
+    emby_lily) choice="5" ;;
+    *) choice="1" ;;
+  esac
+
+  if [[ "$scope" == "internal" ]]; then
+    [[ "$current" == "streaming" ]] && choice="2" || choice="1"
+    read -rp "选择模式（1-2） (默认 ${choice}): " input_mode || return 10
+    [[ -n "$input_mode" ]] && choice="$input_mode"
+    # Legacy 6 is an undisplayed alias; internal numbers never select media.
+    case "$choice" in
+      2|6) echo "streaming" ;;
+      1) echo "normal" ;;
+      *) error "无效模式。" >&2; return 1 ;;
+    esac
+    return
+  fi
+
+  read -rp "选择模式（1-6） (默认 ${choice}): " input_mode || return 10
+  [[ -n "$input_mode" ]] && choice="$input_mode"
+
+  case "$choice" in
+    6) echo "streaming" ;;
+    2) echo "media" ;;
+    3) echo "emby_http" ;;
+    4) echo "emby_https" ;;
+    5) echo "emby_lily" ;;
+    1) echo "normal" ;;
+    *) error "无效模式。" >&2; return 1 ;;
+  esac
+}
+
+ensure_cert_for_domain_interactive() {
+  local domain="$1"
+  local cert_mode="${2:-}"
+
+  if valid_ipv4_host "$domain"; then
+    warn "当前使用的是 IP，证书自动申请通常不适用。"
+    return 1
+  fi
+
+  if [[ -f "${SSL_DIR}/${domain}/fullchain.pem" && -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+    return 0
+  fi
+
+  warn "检测到域名 ${domain} 尚无证书。"
+  local email_rc=0
+  ensure_email_interactive || email_rc=$?
+  [[ "$email_rc" != 10 ]] || return 10
+  if (( email_rc != 0 )); then
+    error "邮箱未设置，无法自动申请证书。"
+    return 1
+  fi
+
+  if [[ -z "$cert_mode" ]]; then
+    cert_mode="$(select_cert_mode_interactive)" || return $?
+  fi
+
+  if ! issue_cert_for_domain "$domain" "$cert_mode"; then
+    error "证书申请失败。"
+    return 1
+  fi
+
+  return 0
+}
+
+# 若配置包含 ssl 监听，则必须同时包含证书指令，避免生成半截 HTTPS 配置
+ensure_ssl_directives_present() {
+  # Includes and inherited http-level certificates are resolved by nginx -t
+  # in the transaction. Structural parsing handles compact/quoted directives.
+  nx_conf_query tls-check "$1" "$NGINX_MAIN_CONF"
+}
+
+add_reverse_proxy() {
+  local domain listen_port backend_port target tmp proxy_mode
+  local desired_port create_port force_enable_https="0" tls_status=0
+
+  require_nginx_installed || return 1
+
+  read -rp "请输入域名或本机IP（如 example.com / 192.168.1.10）: " domain || return 10
+  if ! valid_server_name_input "$domain"; then
+    error "输入格式不合法。请输入可解析域名，或 IPv4 地址（例如 192.168.1.10）。"
+    return 1
+  fi
+
+  read -rp "请输入监听端口（如 80/8080）: " listen_port || return 10
+  if ! valid_port "$listen_port"; then
+    error "监听端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  read -rp "请输入后端/容器端口（如 3000）: " backend_port || return 10
+  if ! valid_port "$backend_port"; then
+    error "后端端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  proxy_mode="$(select_external_mode normal internal)" || return $?
+
+  nx_assert_new_target "$(conf_target_path "$domain" "$listen_port")" || return 1
+
+  desired_port="$listen_port"
+  create_port="$listen_port"
+
+  if is_port_used_os "$listen_port"; then
+    warn "监听端口 ${listen_port} 当前已被占用（Nginx 多站点场景通常可复用）。"
+    if ! confirm "是否继续写入配置并交由 nginx -t 校验？"; then
+      info "已取消内部反代配置。"
+      return 0
+    fi
+
+    # 443 端口复用时，若当前域名还没有证书，直接写入 listen 443 往往会与现有 ssl 配置冲突。
+    # 这里先引导落到 80，后续通过“自动申请证书+启用HTTPS”切到 443。
+    if [[ "$listen_port" == "443" ]] && [[ ! -f "${SSL_DIR}/${domain}/fullchain.pem" || ! -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+      warn "检测到 443 端口复用且当前域名证书不存在，已自动改为先使用 80 端口创建配置。"
+      warn "后续可在同流程自动申请证书并启用 HTTPS。"
+      create_port="80"
+    fi
+
+    # 非 443 的复用端口，如果当前端口已用于 HTTPS 监听，也要避免直接写入纯 HTTP 配置
+    tls_status=0
+    port_has_ssl_listener "$desired_port" || tls_status=$?
+    if (( tls_status > 1 )); then
+      error "无法解析现有 TLS 监听；未创建站点，请先检查现有配置。"
+      return 1
+    fi
+    if (( tls_status == 0 )); then
+      if [[ -f "${SSL_DIR}/${domain}/fullchain.pem" && -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+        warn "检测到端口 ${desired_port} 已用于 HTTPS，且当前域名已有证书。"
+        warn "将在临时文件生成最终 HTTPS 配置，再一次性发布。"
+        create_port="80"
+        force_enable_https="1"
+      else
+        warn "检测到端口 ${desired_port} 已用于 HTTPS，但当前域名暂无证书。"
+        warn "已自动改为先使用 80 端口创建配置，后续申请证书后再切换 HTTPS。"
+        create_port="80"
+      fi
+    fi
+  fi
+
+  target="$(conf_target_path "$domain" "$desired_port")"
+  tmp="$(mktemp /tmp/nginxx-"${domain}"-XXXXXX)" || return 1
+  trap 'rm -f "${tmp:-}"' RETURN
+
+  build_proxy_conf "$domain" "$create_port" "$backend_port" "$tmp" "$proxy_mode" || { rm -f "$tmp"; return 1; }
+  if [[ "$force_enable_https" == "1" ]]; then
+    local tls_tmp
+    tls_tmp="$(mktemp /tmp/nginxx-final-tls-XXXXXX)" || { rm -f "$tmp"; return 1; }
+    if ! nx_https_transform enable "$tmp" "$domain" "$SSL_DIR" "$desired_port" > "$tls_tmp"; then
+      rm -f "$tls_tmp" "$tmp"
+      error "生成最终 HTTPS 配置失败；未发布站点。"
+      return 1
+    fi
+    if ! mv -f "$tls_tmp" "$tmp"; then
+      rm -f "$tls_tmp" "$tmp"
+      return 1
+    fi
+  fi
+  if nx_transaction nx_add_conf "$tmp" "$target"; then
+    info "反向代理配置已生效：${target}"
+
+    if [[ "$force_enable_https" == "1" ]]; then
+      info "已完成：同端口 HTTPS 复用配置已一次性启用。"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if valid_ipv4_host "$domain"; then
+      warn "当前使用的是 IP，证书自动申请通常不适用，已跳过证书流程。"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if [[ -f "${SSL_DIR}/${domain}/fullchain.pem" && -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+      if confirm "检测到已有证书，是否立即启用证书（HTTPS 强制跳转）？"; then
+        if enable_https_for_conf_file "$domain" "$target" "$desired_port"; then
+          info "已完成：反向代理 + HTTPS 启用。"
+        else
+          warn "启用 HTTPS 失败。请检查证书、监听端口占用情况，以及 nginx -t 输出后重试。"
+        fi
+      fi
+    else
+      if confirm "是否立即自动申请证书并启用 HTTPS？"; then
+        # 在当前界面直接设置/保存邮箱（若未设置）
+        if ! ensure_email_interactive; then
+          warn "邮箱未设置成功，已跳过自动证书流程。你可稍后在证书管理里设置。"
+        else
+          local selected_cert_mode
+          selected_cert_mode="$(select_cert_mode_interactive)" || return $?
+          if issue_cert_for_domain "$domain" "$selected_cert_mode"; then
+            if enable_https_for_conf_file "$domain" "$target" "$desired_port"; then
+              info "已完成：反向代理 + 证书 + HTTPS 启用。"
+            else
+              warn "证书已申请成功，但启用 HTTPS 失败。请重点检查监听端口占用和 nginx -t 输出。"
+            fi
+          else
+            warn "证书申请失败。请检查域名解析、端口放行或 DNS API 配置。"
+          fi
+        fi
+      fi
+    fi
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+}
+
+add_external_url_proxy() {
+  local domain listen_port upstream_url target tmp external_mode
+  local stream_upstream_url="" stream_upstream_urls="" source_site_url="" referer_url=""
+  local upstream_tls_verify=on upstream_ca_file="" tls_policy
+  local desired_port create_port force_enable_https="0" tls_status=0
+
+  require_nginx_installed || return 1
+
+  read -rp "请输入域名或本机IP（如 example.com / 192.168.1.10）: " domain || return 10
+  if ! valid_server_name_input "$domain"; then
+    error "输入格式不合法。请输入可解析域名，或 IPv4 地址（例如 192.168.1.10）。"
+    return 1
+  fi
+
+  read -rp "请输入监听端口（如 80/8080）: " listen_port || return 10
+  if ! valid_port "$listen_port"; then
+    error "监听端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  nx_assert_new_target "$(conf_target_path "$domain" "$listen_port")" || return 1
+
+  desired_port="$listen_port"
+  create_port="$listen_port"
+
+  read -rp "请输入外部上游 URL（http/https）: " upstream_url || return 10
+  if ! valid_url "$upstream_url"; then
+    error "上游 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符（{}\\;）。"
+    return 1
+  fi
+
+  external_mode="$(select_external_mode normal)" || return $?
+
+  if [[ "$external_mode" =~ ^emby_ ]]; then
+    read -rp "请输入推流节点 URL（多个可用英文逗号分隔）: " stream_upstream_url || return 10
+    if ! stream_upstream_urls="$(normalize_url_list "$stream_upstream_url")"; then
+      error "推流节点 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+      return 1
+    fi
+    local -a _stream_urls
+    IFS='|' read -r -a _stream_urls <<< "$stream_upstream_urls"
+    stream_upstream_url="${_stream_urls[0]}"
+
+    read -rp "请输入源站公开 URL（用于重定向/替换，默认与主上游相同）: " source_site_url || return 10
+    [[ -z "$source_site_url" ]] && source_site_url="$upstream_url"
+    if ! valid_url "$source_site_url"; then
+      error "源站公开 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+      return 1
+    fi
+
+    read -rp "请输入 Referer URL（默认 ${source_site_url%/}/web/index.html）: " referer_url || return 10
+    [[ -z "$referer_url" ]] && referer_url="$(default_referer_from_url "$source_site_url")"
+  fi
+
+  tls_policy="$(nx_select_upstream_tls "$upstream_url" "$stream_upstream_urls")" || return $?
+  IFS='|' read -r upstream_tls_verify upstream_ca_file <<< "$tls_policy"
+
+  if is_port_used_os "$listen_port"; then
+    warn "监听端口 ${listen_port} 当前已被占用（Nginx 多站点场景通常可复用）。"
+    if ! confirm "是否继续写入配置并交由 nginx -t 校验？"; then
+      info "已取消外部反代配置。"
+      return 0
+    fi
+
+    if [[ "$listen_port" == "443" ]] && [[ ! -f "${SSL_DIR}/${domain}/fullchain.pem" || ! -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+      warn "检测到 443 端口复用且当前域名证书不存在，已自动改为先使用 80 端口创建配置。"
+      warn "后续可在同流程自动申请证书并启用 HTTPS。"
+      create_port="80"
+    fi
+
+    tls_status=0
+    port_has_ssl_listener "$desired_port" || tls_status=$?
+    if (( tls_status > 1 )); then
+      error "无法解析现有 TLS 监听；未创建站点，请先检查现有配置。"
+      return 1
+    fi
+    if (( tls_status == 0 )); then
+      if [[ -f "${SSL_DIR}/${domain}/fullchain.pem" && -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+        warn "检测到端口 ${desired_port} 已用于 HTTPS，且当前域名已有证书。"
+        warn "将在临时文件生成最终 HTTPS 配置，再一次性发布。"
+        create_port="80"
+        force_enable_https="1"
+      else
+        warn "检测到端口 ${desired_port} 已用于 HTTPS，但当前域名暂无证书。"
+        warn "已自动改为先使用 80 端口创建配置，后续申请证书后再切换 HTTPS。"
+        create_port="80"
+      fi
+    fi
+  fi
+
+  target="$(conf_target_path "$domain" "$desired_port")"
+  tmp="$(mktemp /tmp/nginxx-external-"${domain}"-XXXXXX)" || return 1
+  trap 'rm -f "${tmp:-}"' RETURN
+
+  build_external_proxy_conf "$domain" "$create_port" "$upstream_url" "$external_mode" "$tmp" "0" "$stream_upstream_url" "$source_site_url" "$referer_url" "$stream_upstream_urls" "$upstream_tls_verify" "$upstream_ca_file" || { rm -f "$tmp"; return 1; }
+  if [[ "$force_enable_https" == "1" ]]; then
+    local tls_tmp
+    tls_tmp="$(mktemp /tmp/nginxx-final-tls-XXXXXX)" || { rm -f "$tmp"; return 1; }
+    if ! nx_https_transform enable "$tmp" "$domain" "$SSL_DIR" "$desired_port" > "$tls_tmp"; then
+      rm -f "$tls_tmp" "$tmp"
+      error "生成最终 HTTPS 配置失败；未发布站点。"
+      return 1
+    fi
+    if ! mv -f "$tls_tmp" "$tmp"; then
+      rm -f "$tls_tmp" "$tmp"
+      return 1
+    fi
+  fi
+  if nx_transaction nx_add_conf "$tmp" "$target"; then
+    info "外部反代配置已生效：${target}"
+
+    if [[ "$force_enable_https" == "1" ]]; then
+      info "已完成：同端口 HTTPS 复用配置已一次性启用。"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if valid_ipv4_host "$domain"; then
+      warn "当前使用的是 IP，证书自动申请通常不适用，已跳过证书流程。"
+      rm -f "$tmp"
+      return 0
+    fi
+
+    if [[ -f "${SSL_DIR}/${domain}/fullchain.pem" && -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+      if confirm "检测到已有证书，是否立即启用证书（HTTPS 强制跳转）？"; then
+        if enable_https_for_conf_file "$domain" "$target" "$desired_port"; then
+          info "已完成：外部反代 + HTTPS 启用。"
+        else
+          warn "启用 HTTPS 失败。请检查证书、监听端口占用情况，以及 nginx -t 输出后重试。"
+        fi
+      fi
+    else
+      if confirm "是否立即自动申请证书并启用 HTTPS？"; then
+        if ! ensure_email_interactive; then
+          warn "邮箱未设置成功，已跳过自动证书流程。你可稍后在证书管理里设置。"
+        else
+          local selected_cert_mode
+          selected_cert_mode="$(select_cert_mode_interactive)" || return $?
+          if issue_cert_for_domain "$domain" "$selected_cert_mode"; then
+            if enable_https_for_conf_file "$domain" "$target" "$desired_port"; then
+              info "已完成：外部反代 + 证书 + HTTPS 启用。"
+            else
+              warn "证书已申请成功，但启用 HTTPS 失败。请重点检查监听端口占用和 nginx -t 输出。"
+            fi
+          else
+            warn "证书申请失败。请检查域名解析、端口放行或 DNS API 配置。"
+          fi
+        fi
+      fi
+    fi
+  else
+    rm -f "$tmp"
+    return 1
+  fi
+  rm -f "$tmp"
+}
