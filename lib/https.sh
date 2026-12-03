@@ -15,6 +15,12 @@ import sys
 import subprocess
 import os
 import ipaddress
+# Configuration text is emitted with LF regardless of the host platform: a CRLF
+# stdout would rewrite every managed file's line endings.
+try:
+    sys.stdout.reconfigure(newline='\n')
+except (AttributeError, ValueError):
+    pass
 
 operation, filename, domain, ssl_dir, requested, *preserve_sources = sys.argv[1:]
 
@@ -355,11 +361,33 @@ try:
             certfile = actual[0]['args'][1].strip("\"'")
             if not os.path.isabs(certfile) or '$' in certfile or '\\' in certfile:
                 fail('unsupported existing certificate path')
+        def certificate_names(path):
+            # OpenSSL 1.0.2 (CentOS 7) has no -checkhost; parse SAN/CN instead.
+            text = subprocess.run(['openssl', 'x509', '-in', path, '-noout', '-text'], capture_output=True, text=True).stdout
+            found = re.findall(r'DNS:([^,\s]+)', text)
+            if not found:
+                m = re.search(r'Subject:.*?CN\s*=\s*([^,\n/]+)', text)
+                if m: found = [m.group(1).strip()]
+            return found
+
+        def covered_by(names, alias):
+            alias = alias.lower()
+            for name in names:
+                name = name.lower()
+                if name == alias: return True
+                if name.startswith('*.') and alias.count('.') == name.count('.') and alias.endswith(name[1:]):
+                    return True
+            return False
+
         for alias in aliases:
             if not re.fullmatch(r'[A-Za-z0-9.-]+', alias):
                 fail('certificate coverage cannot be established for server_name: ' + alias)
             result = subprocess.run(['openssl', 'x509', '-in', certfile, '-noout', '-checkhost', alias], capture_output=True, text=True)
-            if result.returncode or 'does match certificate' not in result.stdout:
+            if result.returncode == 0 and 'does match certificate' in result.stdout:
+                continue
+            if result.returncode == 0 and 'does NOT match certificate' in result.stdout:
+                fail('certificate does not cover server_name ' + alias + '; install a certificate covering every alias first')
+            if not covered_by(certificate_names(certfile), alias):
                 fail('certificate does not cover server_name ' + alias + '; install a certificate covering every alias first')
         if tls:
             if requested and port(requested) not in (parsed[0][1], '80' if parsed[0][1] == '443' else parsed[0][1]):
