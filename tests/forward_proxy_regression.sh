@@ -1,7 +1,10 @@
 #!/usr/bin/env bash
-# shellcheck disable=SC1090,SC1091,SC2034,SC2317
-# Generic forward proxy: structural render, policy regex, validation and menus.
-# No real Nginx is required; the transaction is invoked but not locked/snapshotted.
+# shellcheck disable=SC1003,SC1090,SC1091,SC2016,SC2034,SC2317
+# SC2016/SC1003: expectation strings are literal Nginx syntax and C escapes;
+# they must never be expanded by the shell.
+# Generic forward proxy (path-prefix mode): rendering, policy, response
+# rewriting, validation and menus. No real Nginx is required; the transaction
+# is invoked but not locked/snapshotted.
 set -euo pipefail
 # shellcheck source=tests/fixtures/test-environment.sh
 source "$(dirname "${BASH_SOURCE[0]}")/fixtures/test-environment.sh"
@@ -24,9 +27,21 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   # Callbacks run directly: this unit test does not exercise locking/reload.
   nx_transaction() ( "$@" )
 
-  # Deterministic HTTP/2 syntax probe without depending on a real Nginx binary.
+  # Deterministic version/module probe without depending on a real Nginx binary.
+  # fake_nginx VERSION [1]; the second argument advertises http_sub_module.
   fake_nginx() {
-    printf '#!/bin/sh\nprintf "%%s\\n" %q >&2\n' "$1" > "$T/nginx"
+    local version="$1" with_sub="${2:-0}"
+    {
+      printf '#!/bin/sh\n'
+      printf 'case "$1" in\n'
+      printf "  -v) printf '%%s\\\\n' %q >&2 ;;\n" "nginx version: nginx/${version}"
+      if [[ "$with_sub" == 1 ]]; then
+        printf "  -V) printf '%%s\\\\n' %q %q >&2 ;;\n" "nginx version: nginx/${version}" 'configure arguments: --with-http_sub_module'
+      else
+        printf "  -V) printf '%%s\\\\n' %q >&2 ;;\n" "nginx version: nginx/${version}"
+      fi
+      printf '  *) exit 1 ;;\nesac\n'
+    } > "$T/nginx"
     chmod +x "$T/nginx"
     NGINX_BIN="$T/nginx"
   }
@@ -45,6 +60,7 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   }
 
   openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=nx-forward-ca \
+    -addext 'subjectAltName=DNS:proxy.example.com' \
     -keyout "$T/ca.key" -out "$T/ca.pem" >/dev/null 2>&1
   mkdir -p "$SSL_DIR/proxy.example.com"
   cp "$T/ca.pem" "$SSL_DIR/proxy.example.com/fullchain.pem"
@@ -72,8 +88,8 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   grep -q 'site.example.com' "$T/list" || fail 'site list omitted a managed site'
   rm -f "$CONF_DIR"/*
 
-  # ---- modern TLS render ----
-  fake_nginx 'nginx version: nginx/1.27.4'
+  # ---- modern TLS render (10 arguments, rewriting off) ----
+  fake_nginx '1.27.4'
   build_forward_proxy_conf 18091 1 proxy.example.com https '*' on "$T/ca.pem" 127.0.0.53 64m \
     "$T/tls.conf"
   for line in \
@@ -88,6 +104,7 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
     "# forward_ca=$T/ca.pem" \
     '# forward_resolvers=127.0.0.53' \
     '# forward_body_limit=64m' \
+    '# forward_body_rewrite=0' \
     '    listen 18091 ssl;' \
     '    server_name proxy.example.com;' \
     '    http2 on;' \
@@ -115,27 +132,32 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   done
   # map values keep raw request bytes; "set $x $1" would re-escape them.
   expect_absent "$T/tls.conf" 'set $nx_forward'
-  # The rendered file must be pure Nginx syntax: no shell escaping may leak.
+  # The removed host mode must leave no trace in rendered configurations.
+  expect_absent "$T/tls.conf" 'forward_mode'
+  expect_absent "$T/tls.conf" 'nx_forward_authority'
+  expect_absent "$T/tls.conf" 'default_server'
+  expect_absent "$T/tls.conf" 'X-NX-Forward-Hop'
+  # No rewriting by default: no sub_filter / Accept-Encoding override.
+  expect_absent "$T/tls.conf" 'sub_filter'
+  expect_absent "$T/tls.conf" 'Accept-Encoding'
   if grep -q '\\' "$T/tls.conf"; then fail 'rendered config contains a backslash escape'; fi
-  # Optional HTTP/2 syntax is chosen from the probed version.
   expect_absent "$T/tls.conf" 'listen 18091 ssl http2;'
-  # Values are readable back from the file itself.
   [[ "$(conf_meta_get "$T/tls.conf" forward_port)" == 18091 ]] || fail 'metadata port lost'
   [[ "$(conf_meta_get "$T/tls.conf" forward_entry)" == proxy.example.com ]] || fail 'metadata entry lost'
+  [[ "$(conf_meta_get "$T/tls.conf" forward_body_rewrite)" == 0 ]] || fail 'metadata rewrite lost'
   [[ "$(nx_forward_meta "$T/tls.conf" forward_resolvers)" == 127.0.0.53 ]] || fail 'metadata resolver lost'
-  # Both structural consumers must accept the file unchanged.
   nx_access_parse "$T/tls.conf" scan > "$T/scan" || fail 'access parser rejected the helper'
   grep -Fxq '1|0.0.0.0:18091|1|0|proxy.example.com' "$T/scan" ||
     fail 'access parser did not report the TLS listener'
   nx_conf_query tls-check "$T/tls.conf" "$NGINX_MAIN_CONF" || fail 'tls-check rejected the helper'
 
   # ---- legacy HTTP/2 syntax ----
-  fake_nginx 'nginx version: nginx/1.22.1'
+  fake_nginx '1.22.1'
   build_forward_proxy_conf 18092 1 proxy.example.com https '*' on "$T/ca.pem" 127.0.0.53 64m \
     "$T/legacy.conf"
   expect_line "$T/legacy.conf" '    listen 18092 ssl http2;'
   expect_absent "$T/legacy.conf" 'http2 on;'
-  fake_nginx 'nginx version: nginx/1.27.4'
+  fake_nginx '1.27.4'
 
   # ---- plain HTTP entry, any target, verification off ----
   build_forward_proxy_conf 18093 0 '' both '*' off '' 1.1.1.1 32m "$T/plain.conf"
@@ -181,17 +203,68 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   printf 'not a certificate\n' > "$T/broken.pem"
   reject_build broken-ca build_forward_proxy_conf 18095 0 '' https '*' on "$T/broken.pem" 1.1.1.1 64m "$T/reject.conf"
   reject_build bad-tls build_forward_proxy_conf 18095 2 '' https '*' off '' 1.1.1.1 64m "$T/reject.conf"
+  reject_build bad-rewrite-flag build_forward_proxy_conf 18095 0 '' https '*' off '' 1.1.1.1 64m "$T/reject.conf" maybe
+
+  # ---- response URL rewriting: absolute address of this port ----
+  fake_nginx '1.27.4' 1
+  build_forward_proxy_conf 18096 1 proxy.example.com https 'api.example.com' on "$T/ca.pem" \
+    127.0.0.53 64m "$T/rewrite.conf" 1
+  for line in \
+    '# forward_body_rewrite=1' \
+    '        proxy_set_header Accept-Encoding "";' \
+    '        sub_filter_once off;' \
+    '        sub_filter_types application/json text/html text/xml text/plain text/css application/javascript text/javascript;' \
+    "        sub_filter 'https://api.example.com/' 'https://proxy.example.com:18096/https://api.example.com/';" \
+    "        sub_filter 'https://api.example.com\"' 'https://proxy.example.com:18096/https://api.example.com\"';" \
+    "        sub_filter \"https://api.example.com'\" \"https://proxy.example.com:18096/https://api.example.com'\";" \
+    "        sub_filter 'https://api.example.com:' 'https://proxy.example.com:18096/https://api.example.com:';" ; do
+    expect_line "$T/rewrite.conf" "$line"
+  done
+  # A single https policy never rewrites plain http URLs.
+  expect_absent "$T/rewrite.conf" "'http://api.example.com/"
+  if grep -q '\\' "$T/rewrite.conf"; then fail 'rewrite config contains a backslash escape'; fi
+  nx_access_parse "$T/rewrite.conf" scan >/dev/null || fail 'access parser rejected the rewrite config'
+  # Default HTTPS port: the port suffix disappears from the rewritten address.
+  build_forward_proxy_conf 443 1 proxy.example.com https 'api.example.com' on "$T/ca.pem" \
+    127.0.0.53 64m "$T/rewrite-443.conf" 1
+  expect_line "$T/rewrite-443.conf" "        sub_filter 'https://api.example.com/' 'https://proxy.example.com/https://api.example.com/';"
+  # "both" also rewrites the plain http scheme form.
+  build_forward_proxy_conf 18097 1 proxy.example.com both 'api.example.com' on "$T/ca.pem" \
+    127.0.0.53 64m "$T/rewrite-both.conf" 1
+  expect_line "$T/rewrite-both.conf" "        sub_filter 'http://api.example.com/' 'https://proxy.example.com:18097/http://api.example.com/';"
+  # No entry domain: fall back to the root-relative prefix (browser-resolvable).
+  build_forward_proxy_conf 18098 0 '' https 'api.example.com' off '' 1.1.1.1 64m \
+    "$T/rewrite-relative.conf" 1
+  expect_line "$T/rewrite-relative.conf" "        sub_filter 'https://api.example.com/' '/https://api.example.com/';"
+  # Rewriting needs the module and concrete (non-wildcard) domains.
+  fake_nginx '1.27.4'
+  reject_build rewrite-no-module build_forward_proxy_conf 18106 0 '' https 'api.example.com' off '' \
+    1.1.1.1 64m "$T/reject.conf" 1
+  fake_nginx '1.27.4' 1
+  reject_build rewrite-star-allow build_forward_proxy_conf 18106 0 '' https '*' off '' 1.1.1.1 64m \
+    "$T/reject.conf" 1
+  reject_build rewrite-wildcard-allow build_forward_proxy_conf 18106 0 '' https 'api.example.com,*.example.org' \
+    off '' 1.1.1.1 64m "$T/reject.conf" 1
+  [[ "$(nx_forward_rewrite_domains 'a.example.com, a.example.com,b.example.com')" == $'a.example.com\nb.example.com' ]] ||
+    fail 'rewrite domain enumeration changed'
+  [[ "$(nx_forward_rewrite_origin 1 proxy.example.com 443)" == 'https://proxy.example.com' ]] ||
+    fail 'rewrite origin lost the default-port rule'
+  [[ "$(nx_forward_rewrite_origin 0 proxy.example.com 33333)" == 'http://proxy.example.com:33333' ]] ||
+    fail 'rewrite origin lost the explicit port'
+  if nx_forward_rewrite_origin 0 '' 33333; then fail 'rewrite origin accepted an empty entry'; fi
 
   # ---- wizard: create, report, rebuild and lifecycle ----
   rm -f "$CONF_DIR"/*
-  nx_forward_wizard <<< $'18095\nproxy.example.com\n1\napi.example.com\n'"$T/ca.pem"$'\n1.1.1.1\n64m\ny\n' \
+  nx_forward_wizard <<< $'18095\nproxy.example.com\n1\napi.example.com\n1\n'"$T/ca.pem"$'\n1.1.1.1\n64m\ny\n' \
     > "$T/wizard.out" 2>&1 || { cat "$T/wizard.out" >&2; fail 'wizard did not create the helper'; }
   [[ -f "$CONF_DIR/00-nx-forward-proxy.conf" ]] || fail 'wizard wrote no config'
   helper="$CONF_DIR/00-nx-forward-proxy.conf"
   expect_line "$helper" '    listen 18095 ssl;'
+  expect_line "$helper" '    server_name proxy.example.com;'
   expect_line "$helper" '# forward_allow=api.example.com'
   expect_line "$helper" "# forward_ca=$T/ca.pem"
-  expect_line "$helper" '    resolver 1.1.1.1 valid=60s;'
+  expect_line "$helper" '# forward_body_rewrite=1'
+  expect_line "$helper" "        sub_filter 'https://api.example.com/' 'https://proxy.example.com:18095/https://api.example.com/';"
   nx_forward_status > "$T/status"
   for line in \
     '通用转发端口：已启用' \
@@ -201,16 +274,51 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
     "上游 TLS 校验：on（$T/ca.pem）" \
     'DNS resolver：1.1.1.1' \
     '请求体上限：64m' \
+    '响应接口改写：开（返回的绝对接口地址改写为 https://proxy.example.com:18095/https://目标站点/…）' \
     "配置文件：$helper" \
     '访问示例：https://proxy.example.com:18095/https://example.com/' ; do
     grep -Fxq -- "$line" "$T/status" || fail "status line missing: $line"
   done
-  # Blank answers keep every stored parameter.
-  nx_forward_wizard <<< $'\n\n\n\n\n\n\ny\n' > "$T/rebuild.out" 2>&1 ||
+  # Blank answers keep every stored parameter (8 values + confirm).
+  nx_forward_wizard <<< $'\n\n\n\n\n\n\n\ny\n' > "$T/rebuild.out" 2>&1 ||
     { cat "$T/rebuild.out" >&2; fail 'rebuild failed'; }
+  expect_line "$helper" '# forward_body_rewrite=1'
   expect_line "$helper" '    listen 18095 ssl;'
-  expect_line "$helper" '# forward_allow=api.example.com'
-  expect_line "$helper" '# forward_port=18095'
+  expect_line "$helper" "        sub_filter 'https://api.example.com/' 'https://proxy.example.com:18095/https://api.example.com/';"
+  # Rewriting can be switched off again (rewrite prompt = 2).
+  nx_forward_wizard <<< $'\n\n\n\n2\n\n\n\ny\n' > "$T/rewrite-off.out" 2>&1 ||
+    { cat "$T/rewrite-off.out" >&2; fail 'rewrite-off rebuild failed'; }
+  expect_line "$helper" '# forward_body_rewrite=0'
+  expect_absent "$helper" 'sub_filter'
+
+  # A configuration written by the removed host mode is reported, not hidden.
+  cp "$helper" "$T/helper.saved"
+  cat > "$helper" <<'LEGACY'
+# managed_by=Nginx-X
+# forward_mode=host
+# forward_port=18099
+# forward_tls=0
+# forward_entry=
+# forward_protocols=http
+# forward_allow=site.example
+# forward_verify=on
+# forward_ca=
+# forward_resolvers=1.1.1.1
+# forward_body_limit=0
+server { listen 18099 default_server; server_name _; location / { return 200; } }
+LEGACY
+  nx_forward_status > "$T/legacy-status" || fail 'legacy status failed'
+  grep -q '旧版 Host 路由' "$T/legacy-status" || fail 'legacy host configuration was not reported'
+  # Rebuilding it produces a prefix-mode configuration (prompt count unchanged).
+  nx_forward_wizard <<< $'\n\n\n\n\n\n\n\ny\n' > "$T/legacy-rebuild.out" 2>&1 ||
+    { cat "$T/legacy-rebuild.out" >&2; fail 'legacy rebuild failed'; }
+  expect_absent "$helper" 'forward_mode'
+  expect_absent "$helper" 'default_server'
+  expect_line "$helper" '# forward_port=18099'
+  expect_line "$helper" '# forward_protocols=https'
+  expect_line "$helper" '    server_name _;'
+  cp "$T/helper.saved" "$helper"
+
   # EOF at the first prompt is cancellation, never a publish.
   rc=0
   nx_forward_wizard < /dev/null > /dev/null 2>&1 || rc=$?
@@ -234,7 +342,7 @@ for entry in "$ROOT/nx.sh" "$T/nx"; do
   nx_forward_status > "$T/status" || fail 'absent status failed'
   grep -Fxq '通用转发端口：未创建' "$T/status" || fail 'absent status missing'
 
-  echo "PASS: $(basename "$entry") forward proxy render, policy, validation and menus"
+  echo "PASS: $(basename "$entry") forward proxy render, policy, rewriting, validation and menus"
  )
 done
 echo 'ok: forward proxy regression'
