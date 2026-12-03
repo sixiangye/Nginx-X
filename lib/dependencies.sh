@@ -70,7 +70,7 @@ NXISOLATED
 NXPACKAGES
   then
     rc=1
-    printf 'dependencies: package installation did not complete (%s: %s); old nx entry was not replaced, but the package manager may have left partial package state; resolve it before retrying\n' "$manager" "$*" >&2
+    printf 'dependencies: package installation did not complete (%s: %s); the package manager may have left partial package state, resolve it before retrying\n' "$manager" "$*" >&2
   fi
   ${SUDO:-} rm -rf "$scratch" || return 1
   return "$rc"
