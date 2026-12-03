@@ -14,7 +14,12 @@ nx_repo_fetch() {
 # Trust anchors published at https://nginx.org/en/linux_packages.html.
 nx_repo_validate_key() {
   local records fingerprints fingerprint
-  records="$(gpg --batch --homedir "$2" --show-keys --with-colons "$1" 2>/dev/null)" || return 1
+  records="$(gpg --batch --homedir "$2" --show-keys --with-colons "$1" 2>/dev/null)" || {
+    # GnuPG < 2.1 (CentOS 7) has no --show-keys: import into the private temp
+    # home and list the primary keys from there.
+    gpg --batch --homedir "$2" --import "$1" >/dev/null 2>&1 || return 1
+    records="$(gpg --batch --homedir "$2" --with-colons --list-keys 2>/dev/null)" || return 1
+  }
   fingerprints="$(printf '%s\n' "$records" | awk -F: '$1=="pub" {primary=1; next} $1=="fpr" && primary {print $10; primary=0}')"
   [[ -n "$fingerprints" ]] || return 1
   while IFS= read -r fingerprint; do
@@ -49,14 +54,14 @@ nx_install_repository() (
   case "$pkg" in
     apt)
       [[ "$os" == ubuntu || "$os" == debian ]] || { error "没有适用于 $os 的官方 APT 仓库。"; return 1; }
-      [[ "$codename" =~ ^[a-z][a-z0-9-]*$ ]] || return 1
+      [[ "$codename" =~ ^[a-z][a-z0-9-]*$ ]] || { error "无法确定 ${os} 的发行版代号（codename=${codename:-空}），已跳过官方仓库。"; return 1; }
       source="${NX_APT_SOURCE:-/etc/apt/sources.list.d/nginx.list}"
       key="${NX_REPO_KEY:-/usr/share/keyrings/nginx-archive-keyring.gpg}"
       metadata="$os/dists/$codename/Release" ;;
     dnf|yum)
       case "$os" in centos|rhel|rocky|almalinux) ;; *) error "没有适用于 $os 的官方 RPM 仓库。"; return 1 ;; esac
       version="${version%%.*}"
-      [[ "$version" =~ ^[0-9]+$ && "$arch" =~ ^(x86_64|aarch64)$ ]] || return 1
+      [[ "$version" =~ ^[0-9]+$ && "$arch" =~ ^(x86_64|aarch64)$ ]] || { error "无法确定 ${os} 的版本/架构（version=${version:-空} arch=${arch:-空}），已跳过官方仓库。"; return 1; }
       source="${NX_RPM_SOURCE:-/etc/yum.repos.d/nginx.repo}"
       key="${NX_REPO_KEY:-/etc/pki/rpm-gpg/nginx-signing.key}"
       metadata="centos/$version/$arch/repodata/repomd.xml" ;;
@@ -130,7 +135,7 @@ nx_install_repository() (
     else
       ${SUDO} "$pkg" --disablerepo='*' --enablerepo=nginx-stable --setopt=timeout=20 --setopt=retries=1 makecache -y || continue
       # Dependencies may come from existing OS sources; do not alter them.
-      ${SUDO} "$pkg" --setopt=timeout=20 --setopt=retries=1 --exclude=nginx-mod* install -y nginx --setopt="*.exclude=nginx" --setopt=nginx-stable.exclude= || continue
+      ${SUDO} "$pkg" --setopt=timeout=20 --setopt=retries=1 --exclude='nginx-mod*' install -y nginx --setopt="*.exclude=nginx" --setopt=nginx-stable.exclude= || continue
     fi
     success=1
     return 0
@@ -143,7 +148,7 @@ nx_repo_publish() {
   local tmp
   [[ ! -L "$2" && ( ! -e "$2" || -f "$2" ) ]] || return 1
   tmp="$(${SUDO} mktemp "$(dirname "$2")/.nx-repo.XXXXXX")" || return 1
-  if ${SUDO} install -m 0644 "$1" "$tmp" && ${SUDO} mv -fT -- "$tmp" "$2"; then return 0; fi
+  if ${SUDO} install -m 0644 "$1" "$tmp" && nx_move_replace "$tmp" "$2"; then return 0; fi
   ${SUDO} rm -f -- "$tmp"
   return 1
 }
