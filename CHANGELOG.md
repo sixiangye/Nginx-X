@@ -2,6 +2,67 @@
 
 ---
 
+## [3.4.26] - 2026-12-03
+
+### Changed
+- 通用转发端口的**响应接口改写**改为输出「入口绝对地址 + 目标前缀」，例如 `https://api.example.com/v1` → `https://proxy.example:33333/https://api.example.com/v1`，不再是根相对前缀 `/https://…`；这样需要绝对 URL 的客户端/SDK 也会继续经本端口访问。未配置入口域名（仅 HTTP 的 `-`）时仍回退为相对前缀。
+- 状态与向导摘要会显示改写后的入口地址前缀；开启条件不变（允许列表必须是明确域名、Nginx 需编译 `http_sub_module`、上游收到空 `Accept-Encoding`）。
+
+### Removed
+- 移除通用转发端口的 **Host 路由（整站转发）** 方式（3.4.24–3.4.25 提供）：它依赖客户端改 DNS、两套解析、独立端口与入口证书覆盖，与「一个端口按路径反代任意目标」的单一语义冲突。存量 `forward_mode=host` 配置不会被自动改写：状态页提示「旧版 Host 路由」，重建后回到路径前缀方式，重建前该端口仍按原配置运行。
+
+### Fixed
+- 重建旧 Host 路由配置时，`http` 单协议策略与 `default_server` 监听不再让路径前缀向导/校验失败（策略会被忽略并要求重新选择）。
+- 移除 Host 路由后，生成配置不再包含 `forward_mode`、`server_name _` + `default_server`、`X-NX-Forward-Hop` 等仅该方式需要的指令。
+
+### Changed
+- `APP_VERSION`、菜单标题、README 和 bundle 版本同步至 `3.4.26`。
+
+## [3.4.25] - 2026-12-03
+
+审计修复批次（`docs/code-audit-2026-12-03.md`）。
+
+### Fixed
+- 统一内置仓库地址为 README/测试使用的 `Xiuyixx/Nginx-X`，避免一键安装与自更新从另一个仓库拉取代码（高-1）。
+- 去掉对 GNU `mv -T` 的硬依赖：新增 `nx_move_file`/`nx_move_replace`（BusyBox 无 `-T` 时回退到受保护的两参替换），覆盖安装入口、默认站点停用、系统 DNS 发布、DNS/邮箱凭据保存、证书 dispatcher 与仓库源发布（高-2）。
+- 明确 Bash ≥ 4.4 契约：`nx.sh`、`install.sh` 入口提前拒绝旧版本，README 同步声明，避免 `set -u` 空数组在事务链中崩溃（高-3）。
+- `nx_acme_sync_routes` 对无法识别的 `.nx-acme-*.state` 文件名改为告警并跳过，不再让每个配置事务失败（C-1）。
+- `valid_url` 拒绝多上游分隔符 `|`、userinfo `@` 与引号，`url_host` 剥离 userinfo，避免推流列表被静默拆分与主机解析错误（C-2）。
+- 通用转发端口：端口冲突只统计已启用站点（停用站点不占端口）且解析失败带文件名（C-3）；默认 resolver 允许 `/etc/resolv.conf` 符号链接（C-4）；入口域名在两种模式下都先行校验（C-5）；新配置必须显式填写目标允许列表，`*` 才代表任意目标并二次确认，去掉“全部回车即开放代理”的危险默认（F-1）。
+- 证书覆盖校验兼容 OpenSSL 1.0.2（无 `x509 -checkhost` 时解析 SAN/CN），并移除 CPython 私有 API `ssl._ssl._test_decode_cert`（A-1）。
+- HTTP-01 自检的 DNS 解析在 BusyBox 上回退到 `getent hosts`（A-2）。
+- apt codename 在缺少 `lsb_release` 时回退到 `/etc/os-release` 的 `VERSION_CODENAME`（A-3）。
+- `version_gt` 改为纯 Bash 实现；`nginx_latest_version_online` 不再依赖 `sort -V`，并正确结束 Stable 区块，避免 `ssl_reject_handshake` 能力判断 fail-open（A-5）。
+- `build-bundle.sh` 构建期断言 loader 标记存在、产物不含加载循环、拒绝覆盖 `nx.sh`，改为临时文件原子发布（B-2）。
+- backend 参数解析从尾部识别 `--context`/`--held` 并纳入统一异常处理，操作数形如 `--held.conf` 时不再裸 traceback（E-1）。
+- `enable_conf`/`disable_conf` 增加受保护站点预检查与中文提示；启用接受任意 `.conf.*` 停用后缀（E-2）。
+- 部署成功后的备份清理失败只告警，不再把已上线证书判为失败（D-5）。
+- GCE DNS 变量改为 acme.sh 期望的 `GCE_PROJECT`/`GCE_SERVICE_ACCOUNT`（密钥文件路径），并补充 acme.sh 凭据落盘提醒（D-1/D-2）。
+- 配置解析器以 `utf-8-sig` 读取，带 BOM 的受管文件不再产生重复元数据自锁（C-6）；`access_default` 写入前校验 socket 格式（C-7）。
+- HTTP-01 改 DNS-01 分支关闭继承的 lease fd（4.1）。
+- backend 事务上下文校验锁描述符：伪造 `NX_IN_TRANSACTION` 时明确拒绝，而不是触发未定义变量（E-3）。
+- 证书列表读取失败不再伪装成“未发现已签发证书”，直接报告 acme.sh 输出（D-4）；DNS 测试域名为空/非法时给出明确错误。
+- 仓库安装失败时给出 codename/版本/架构缺失的具体原因，不再静默 `return 1`。
+- `.conf.<suffix>` 停用站点恢复支持点号域名（按最后一个 `.conf.` 截断），并保留受保护站点预检查。
+
+### Changed
+- 删除误提交的 `nx.txt`；修正 `http.d` 目录判断、未导出的 `LC_ALL`、WebSocket map 重复检查、`lsb_release` 依赖、裸 `nginx` 调用、`/proc/net/tcp` 兜底（补 tcp6 与 LISTEN 状态）、仓库 `--exclude` 引号与旧 GnuPG `--show-keys` 兼容。
+- `APP_VERSION`、菜单标题、README 和 bundle 版本同步至 `3.4.25`。
+
+## [3.4.24] - 2026-12-03
+
+### Added
+- 通用转发端口新增 **Host 路由（整站转发）**：按请求 `Host` 把整站请求转发到同名上游（入口端口去掉），路径与查询原样保留，不再要求 `/https://目标/路径` 前缀；监听使用 `server_name _` + `default_server`，传输设置与 Stream 模式一致（不缓冲、不限请求体、长超时）。原有路径前缀方式保持默认兼容。
+- Host 路由的请求守卫：缺少 `Host` 或 `Host` 为 IP 字面量返回 400、超出允许列表返回 403、请求已带 `X-NX-Forward-Hop` 返回 508（自环）；允许列表为具体域名时，建站前用 `openssl x509 -checkhost` 校验入口证书覆盖。
+- 新增 `forward_mode` 元数据与状态输出（转发方式、自环保护、独立端口与证书要求）；重建向导可直接切换两种方式，新配置默认 Host 路由，存量配置保持路径前缀；Host 路由拒绝与纳管站点共用端口。
+
+### Fixed
+- 修复 `lib/forward.sh` 未被加载的问题：源码模式下菜单“6) 通用转发端口”与 forward 回归会因函数未定义失败（bundle 不受影响）。
+- 配置结构解析器固定以 UTF-8 读写标准输出，避免非 UTF-8 locale 下重写配置时损坏内容；解析失败信息现在包含文件名。
+
+### Changed
+- `APP_VERSION`、菜单标题、README 和 bundle 版本同步至 `3.4.24`。
+
 ## [3.4.23] - 2026-11-30
 
 ### Added
