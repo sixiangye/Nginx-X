@@ -11,6 +11,14 @@
 # excluded from the site list, the import scan and the derived access policy.
 # Target hosts are resolved at request time, therefore the generated server
 # always carries an explicit resolver.
+#
+# Optional response rewriting (prefix mode only): absolute URLs of the allowed
+# targets found in response bodies are rewritten back into this port's address,
+# so endpoints returned by the target keep using the forward port, e.g.
+#   https://api.example.com/v1  ->  https://proxy.example:33333/https://api.example.com/v1
+# When no entry domain is configured the rewrite falls back to the root-relative
+# form /https://api.example.com/v1 (correct for browsers, not for absolute-URL
+# consumers).
 
 nx_forward_conf_path() {
   printf '%s\n' "${CONF_DIR}/00-nx-forward-proxy.conf"
@@ -78,7 +86,9 @@ PYNXFORWARDRESOLVER
 nx_forward_default_resolvers() {
   local file="${NX_FORWARD_RESOLV_CONF:-/etc/resolv.conf}" candidate normalized
   local -a valid=()
-  [[ -f "$file" && ! -L "$file" && -r "$file" ]] || return 1
+  # /etc/resolv.conf is a symlink to the systemd-resolved stub on Ubuntu; the
+  # resolver list is read-only, so following the link is correct.
+  [[ -f "$file" && -r "$file" ]] || return 1
   while IFS= read -r candidate; do
     [[ -n "$candidate" ]] || continue
     normalized="$(nx_forward_resolvers_normalize "$candidate" 2>/dev/null)" || continue
@@ -115,6 +125,40 @@ nx_forward_allow_regex() {
   printf '%s\n' "$result"
 }
 
+# Response rewriting renders sub_filter directives; probe the real binary and
+# refuse when the module is missing instead of failing every later nginx -t.
+nx_forward_sub_module_available() {
+  local build
+  build="$("${NGINX_BIN:-nginx}" -V 2>&1 || true)"
+  [[ "$build" == *http_sub_module* ]]
+}
+
+# Enumerate the concrete domains of an allow list for response rewriting, one
+# per line, in order, without duplicates. sub_filter matches literal text, so
+# "*" and "*.suffix" wildcards cannot be enumerated and are rejected instead of
+# silently rewriting nothing.
+nx_forward_rewrite_domains() {
+  local spec="$1" entry normalized found=""
+  local -a entries=()
+  local -A seen=()
+  [[ -n "$spec" ]] || { error "目标允许列表不能为空。" >&2; return 1; }
+  IFS=',' read -r -a entries <<< "$spec"
+  for entry in "${entries[@]}"; do
+    normalized="$(trim_spaces "$entry")"
+    [[ -n "$normalized" ]] || continue
+    if [[ "$normalized" == '*' || "$normalized" == '*.'* ]]; then
+      error "响应接口改写只支持明确域名（不支持 * 或 *.example.com）：${normalized}" >&2
+      return 1
+    fi
+    valid_domain "$normalized" || { error "目标允许列表格式不合法：${normalized}" >&2; return 1; }
+    [[ -z "${seen[$normalized]:-}" ]] || continue
+    seen["$normalized"]=1
+    printf '%s\n' "$normalized"
+    found=1
+  done
+  [[ -n "$found" ]] || { error "目标允许列表不能为空。" >&2; return 1; }
+}
+
 # Request-time policy: the evaluated target must match this Nginx regex.
 # "*" means any host; otherwise the allow list is embedded in the pattern.
 nx_forward_policy_regex() {
@@ -133,9 +177,26 @@ nx_forward_policy_regex() {
   printf '^%s://%s$\n' "$scheme" "$authority"
 }
 
+# Absolute address of this forward port, used as the response-rewrite prefix.
+# Only an entry name is a stable, client-facing authority: without it the
+# rewrite falls back to the root-relative form and this function fails.
+# Usage: nx_forward_rewrite_origin TLS ENTRY PORT
+nx_forward_rewrite_origin() {
+  local tls_enabled="$1" entry="$2" listen_port="$3" scheme="http" origin
+  valid_port "$listen_port" || return 1
+  [[ "$tls_enabled" == 1 ]] && scheme="https"
+  [[ -n "$entry" ]] || return 1
+  origin="${scheme}://${entry}"
+  if [[ "${scheme}:${listen_port}" != "https:443" && "${scheme}:${listen_port}" != "http:80" ]]; then
+    origin="${origin}:${listen_port}"
+  fi
+  printf '%s\n' "$origin"
+}
+
 # Human readable example for the configured parameters.
 nx_forward_example_url() {
-  local tls_enabled="$1" entry="$2" listen_port="$3" scheme="http" authority
+  local tls_enabled="$1" entry="$2" listen_port="$3"
+  local scheme="http" authority
   if [[ "$tls_enabled" == 1 ]]; then scheme="https"; fi
   authority="${entry:-<本机IP或域名>}"
   if [[ "${scheme}:${listen_port}" != "https:443" && "${scheme}:${listen_port}" != "http:80" ]]; then
@@ -147,37 +208,66 @@ nx_forward_example_url() {
 # Render the listener. Every interpolated value is validated here because this
 # is the only place that writes Nginx syntax; callers must not bypass it.
 #
-# Usage: build_forward_proxy_conf PORT TLS ENTRY PROTOCOLS ALLOW VERIFY CA RESOLVERS LIMIT OUT
+# Usage: build_forward_proxy_conf PORT TLS ENTRY PROTOCOLS ALLOW VERIFY CA RESOLVERS LIMIT OUT [BODY_REWRITE]
 #   TLS      1 = https listener using ENTRY certificate, 0 = plain http
-#   ENTRY    entry name (certificate + server_name); "_" when empty
+#   ENTRY    entry name (certificate + server_name); empty = HTTP with "_"
+#   PROTOCOLS https|both (a single target scheme policy)
 #   ALLOW    "*" or comma separated target hosts
 #   VERIFY   on|off upstream TLS verification for https targets
 #   CA       PEM bundle used when VERIFY is on (validated by the shared policy)
+#   BODY_REWRITE 1 = rewrite absolute URLs of the allowed targets found in
+#              response bodies into this port's address (sub_filter), so
+#              returned endpoints keep using the forward port
 build_forward_proxy_conf() {
   local listen_port="$1" tls_enabled="$2" entry="$3" protocols="$4" allow_list="$5"
   local tls_verify="$6" tls_ca="$7" resolvers="$8" body_limit="$9" out="${10}"
-  local policy http2_syntax listen_flags="" tls_block="" verify_block=""
+  local body_rewrite="${11:-0}"
+  local policy http2_syntax listen_options="" tls_block="" verify_block=""
   local tls_result entry_name
+  local rewrite_domains="" rewrite_block="" rewrite_domain rewrite_scheme
+  local rewrite_prefix="/" rewrite_origin=""
+  local -a rewrite_schemes=()
 
   valid_port "$listen_port" || { error "监听端口不合法：${listen_port}" >&2; return 1; }
   [[ "$tls_enabled" == 0 || "$tls_enabled" == 1 ]] || { error "HTTPS 开关不合法：${tls_enabled}" >&2; return 1; }
   [[ -n "$tls_verify" ]] || tls_verify=on
   [[ -n "$body_limit" ]] || body_limit=64m
-  [[ "$body_limit" =~ ^[1-9][0-9]{0,4}[kKmMgG]?$ ]] || { error "请求体上限不合法：${body_limit}" >&2; return 1; }
+  [[ "$body_limit" =~ ^(0|[1-9][0-9]{0,4}[kKmMgG]?)$ ]] || {
+    error "请求体上限不合法：${body_limit}（0 表示不限制）" >&2
+    return 1
+  }
   if [[ -z "$allow_list" ]]; then allow_list='*'; fi
+  case "$protocols" in
+    https|both) ;;
+    *) error "目标协议策略必须为 https 或 both。" >&2; return 1 ;;
+  esac
   policy="$(nx_forward_policy_regex "$protocols" "$allow_list")" || return 1
+  case "$body_rewrite" in
+    0|1) ;;
+    *) error "响应接口改写开关不合法（0 或 1）：${body_rewrite}" >&2; return 1 ;;
+  esac
+  # Response rewriting has its own contract: the sub_filter module must exist
+  # and the allow list must be enumerable domains, because sub_filter matches
+  # literal text and cannot cover "*" or wildcards.
+  if [[ "$body_rewrite" == 1 ]]; then
+    nx_forward_sub_module_available || { error "当前 Nginx 未编译 http_sub_module（sub_filter），无法启用响应接口改写。" >&2; return 1; }
+    rewrite_domains="$(nx_forward_rewrite_domains "$allow_list")" || return 1
+  fi
   resolvers="$(nx_forward_resolvers_normalize "$resolvers")" || {
     error "DNS resolver 地址不合法（需要 IP，可带端口；最多 4 个）。" >&2; return 1
   }
 
-  # Upstream verification is shared with the external proxy policy: never
-  # downgrade silently to "off" when a CA is missing or invalid.
+  # Upstream verification is shared with the external proxy policy.
   tls_result="$(nx_external_tls_policy "https://forward.invalid" "" "" "$tls_verify" "$tls_ca")" || return 1
   IFS='|' read -r tls_verify tls_ca <<< "$tls_result"
 
   entry_name="${entry:-_}"
-  if [[ "$tls_enabled" == 1 ]]; then
+  # The entry name is interpolated into server_name whenever it is present,
+  # regardless of TLS: validate it once, before any branch.
+  if [[ -n "$entry" ]]; then
     valid_server_name_input "$entry" || { error "入口域名不合法：${entry}" >&2; return 1; }
+  fi
+  if [[ "$tls_enabled" == 1 ]]; then
     [[ -f "${SSL_DIR}/${entry}/fullchain.pem" && -r "${SSL_DIR}/${entry}/fullchain.pem" &&
        -f "${SSL_DIR}/${entry}/privkey.pem" && -r "${SSL_DIR}/${entry}/privkey.pem" ]] || {
       error "缺少 ${entry} 的证书：${SSL_DIR}/${entry}/fullchain.pem 或 privkey.pem" >&2
@@ -185,13 +275,13 @@ build_forward_proxy_conf() {
     }
     http2_syntax="$(nginx_http2_syntax)"
     if [[ "$http2_syntax" == directive ]]; then
-      listen_flags="ssl"
+      listen_options="ssl"
       tls_block="    http2 on;
     ssl_certificate     ${SSL_DIR}/${entry}/fullchain.pem;
     ssl_certificate_key ${SSL_DIR}/${entry}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
     else
-      listen_flags="ssl http2"
+      listen_options="ssl http2"
       tls_block="    ssl_certificate     ${SSL_DIR}/${entry}/fullchain.pem;
     ssl_certificate_key ${SSL_DIR}/${entry}/privkey.pem;
     ssl_protocols TLSv1.2 TLSv1.3;"
@@ -207,6 +297,37 @@ build_forward_proxy_conf() {
         proxy_ssl_verify off;"
   fi
 
+  # Response URL rewriting: every absolute URL of an allowed target found in a
+  # response body is rewritten into this port's address, so endpoints returned
+  # by the target keep using the forward port. With an entry name the rewrite
+  # target is absolute (https://proxy.example:33333/...); without one it falls
+  # back to the root-relative form (/https://...), which browsers resolve
+  # against the entry origin. sub_filter matches literal text, so the upstream
+  # must not compress: Accept-Encoding is cleared.
+  if [[ "$body_rewrite" == 1 ]]; then
+    if rewrite_origin="$(nx_forward_rewrite_origin "$tls_enabled" "$entry" "$listen_port")"; then
+      rewrite_prefix="${rewrite_origin}/"
+    fi
+    case "$protocols" in
+      both) rewrite_schemes=(https http) ;;
+      *) rewrite_schemes=(https) ;;
+    esac
+    rewrite_block=$'\n'"        # Rewrite absolute URLs of the allowed targets into this port's"
+    rewrite_block+=$'\n'"        # address, so endpoints returned by the target keep using the"
+    rewrite_block+=$'\n'"        # forward port (literal sub_filter matching)."
+    rewrite_block+=$'\n'"        proxy_set_header Accept-Encoding \"\";"
+    rewrite_block+=$'\n'"        sub_filter_once off;"
+    rewrite_block+=$'\n'"        sub_filter_types application/json text/html text/xml text/plain text/css application/javascript text/javascript;"
+    while IFS= read -r rewrite_domain; do
+      for rewrite_scheme in "${rewrite_schemes[@]}"; do
+        rewrite_block+=$'\n'"        sub_filter '${rewrite_scheme}://${rewrite_domain}/' '${rewrite_prefix}${rewrite_scheme}://${rewrite_domain}/';"
+        rewrite_block+=$'\n'"        sub_filter '${rewrite_scheme}://${rewrite_domain}\"' '${rewrite_prefix}${rewrite_scheme}://${rewrite_domain}\"';"
+        rewrite_block+=$'\n'"        sub_filter \"${rewrite_scheme}://${rewrite_domain}'\" \"${rewrite_prefix}${rewrite_scheme}://${rewrite_domain}'\";"
+        rewrite_block+=$'\n'"        sub_filter '${rewrite_scheme}://${rewrite_domain}:' '${rewrite_prefix}${rewrite_scheme}://${rewrite_domain}:';"
+      done
+    done <<< "$rewrite_domains"
+  fi
+
   cat > "$out" <<EOF
 # managed_by=Nginx-X
 # nx_forward_proxy=1
@@ -219,6 +340,7 @@ build_forward_proxy_conf() {
 # forward_ca=${tls_ca}
 # forward_resolvers=${resolvers}
 # forward_body_limit=${body_limit}
+# forward_body_rewrite=${body_rewrite}
 
 # Generic forward proxy: /<scheme>://<target-host>[/path] is parsed per request
 # and proxied, so one listener serves any number of target sites.
@@ -242,8 +364,8 @@ map \$request_uri \$nx_forward_scheme {
 }
 
 server {
-    listen ${listen_port}${listen_flags:+ ${listen_flags}};
-$(nginx_listen_ipv6_line "$listen_port" "$listen_flags")
+    listen ${listen_port}${listen_options:+ ${listen_options}};
+$(nginx_listen_ipv6_line "$listen_port" "$listen_options")
     server_name ${entry_name};
 ${tls_block}
 
@@ -272,7 +394,7 @@ ${tls_block}
         proxy_set_header Connection \$connection_upgrade;
 
         # Keep redirects that point at the target inside this listener.
-        proxy_redirect \$nx_forward_origin /\$nx_forward_origin;
+        proxy_redirect \$nx_forward_origin /\$nx_forward_origin;${rewrite_block}
 
         proxy_ssl_server_name on;
 ${verify_block}
@@ -307,7 +429,7 @@ nx_forward_remove_files() {
 
 nx_forward_status() {
   local path state status port tls entry protocols allow_list tls_verify tls_ca resolvers
-  local body_limit protocol_text allow_text verify_text
+  local body_limit body_rewrite legacy_mode protocol_text allow_text verify_text rewrite_origin=""
   path="$(nx_forward_conf_path)"
   state="$(nx_forward_state)"
   case "$state" in
@@ -324,6 +446,9 @@ nx_forward_status() {
   tls_ca="$(nx_forward_meta "$path" forward_ca)" || return 1
   resolvers="$(nx_forward_meta "$path" forward_resolvers)" || return 1
   body_limit="$(nx_forward_meta "$path" forward_body_limit)" || return 1
+  body_rewrite="$(nx_forward_meta "$path" forward_body_rewrite)" || return 1
+  [[ -n "$body_rewrite" ]] || body_rewrite=0
+  legacy_mode="$(nx_forward_meta "$path" forward_mode)" || return 1
 
   if [[ "$tls" == 1 ]]; then
     protocol_text="HTTPS（证书：${entry}）"
@@ -332,6 +457,7 @@ nx_forward_status() {
   fi
   case "$protocols" in
     both) protocol_text="${protocol_text}；目标 http + https" ;;
+    http) protocol_text="${protocol_text}；目标仅 http" ;;
     *) protocol_text="${protocol_text}；目标仅 https" ;;
   esac
   if [[ -z "$allow_list" || "$allow_list" == '*' ]]; then
@@ -342,12 +468,24 @@ nx_forward_status() {
   if [[ "$tls_verify" == on ]]; then verify_text="on（${tls_ca}）"; else verify_text="off（不校验，存在风险）"; fi
 
   printf '通用转发端口：%s\n' "$status"
+  if [[ "$legacy_mode" == host ]]; then
+    printf '配置方式：旧版 Host 路由（该方式已移除；请用 1) 创建/重建 重建为路径前缀方式，不会自动改写存量配置）\n'
+  fi
   printf '监听端口：%s\n' "${port:-未知}"
   printf '入口协议：%s\n' "$protocol_text"
   printf '目标允许：%s\n' "$allow_text"
   printf '上游 TLS 校验：%s\n' "$verify_text"
   printf 'DNS resolver：%s\n' "${resolvers:-未知}"
   printf '请求体上限：%s\n' "${body_limit:-未知}"
+  if [[ "$body_rewrite" == 1 ]]; then
+    if rewrite_origin="$(nx_forward_rewrite_origin "$tls" "$entry" "$port")"; then
+      printf '响应接口改写：开（返回的绝对接口地址改写为 %s/https://目标站点/…）\n' "$rewrite_origin"
+    else
+      printf '响应接口改写：开（未配置入口域名，改写为相对前缀 /https://目标站点/…）\n'
+    fi
+  else
+    printf '响应接口改写：关\n'
+  fi
   printf '配置文件：%s\n' "$path"
   printf '访问示例：%s\n' "$(nx_forward_example_url "$tls" "$entry" "$port")"
 }
@@ -383,12 +521,13 @@ nx_forward_delete() {
 
 # Interactive create/rebuild. Blank answers keep the values of the existing
 # file so a rebuild only needs the parameters the operator wants to change.
+# Configurations written by the removed host mode are rebuilt as prefix mode.
 nx_forward_wizard() {
-  local path meta_path state old="" tmp_input input
+  local path state meta_path old="" tmp_input input
   local current_port="" current_entry="" current_protocols=""
   local current_allow="" current_verify="on" current_ca="" current_resolvers=""
-  local current_limit="" default_resolvers=""
-  local port tls=0 entry protocols allow_list tls_verify tls_ca resolvers body_limit
+  local current_limit="" current_rewrite="" current_mode="" default_resolvers=""
+  local port tls=0 entry protocols allow_list tls_verify tls_ca resolvers body_limit body_rewrite
 
   require_nginx_installed || return 1
   path="$(nx_forward_conf_path)"
@@ -398,6 +537,7 @@ nx_forward_wizard() {
 
   if [[ -f "$meta_path" ]]; then
     current_port="$(nx_forward_meta "$meta_path" forward_port)" || return 1
+    current_mode="$(nx_forward_meta "$meta_path" forward_mode)" || return 1
     current_entry="$(nx_forward_meta "$meta_path" forward_entry)" || return 1
     current_protocols="$(nx_forward_meta "$meta_path" forward_protocols)" || return 1
     current_allow="$(nx_forward_meta "$meta_path" forward_allow)" || return 1
@@ -405,11 +545,24 @@ nx_forward_wizard() {
     current_ca="$(nx_forward_meta "$meta_path" forward_ca)" || return 1
     current_resolvers="$(nx_forward_meta "$meta_path" forward_resolvers)" || return 1
     current_limit="$(nx_forward_meta "$meta_path" forward_body_limit)" || return 1
+    current_rewrite="$(nx_forward_meta "$meta_path" forward_body_rewrite)" || return 1
     [[ -n "$current_verify" ]] || current_verify=on
+    [[ -n "$current_rewrite" ]] || current_rewrite=0
+    # A legacy single-scheme policy from the removed host mode is not a valid
+    # prefix policy; drop it so the operator is asked once instead of failing.
+    case "$current_protocols" in
+      https|both) ;;
+      *) current_protocols="" ;;
+    esac
+  fi
+  if [[ "$current_mode" == host ]]; then
+    warn "检测到旧版 Host 路由配置；该方式已移除，本次将按路径前缀方式重建。"
   fi
 
-  echo "通用转发端口：单个端口按 /<协议>://<目标域名>[/路径] 转发到任意目标站点。"
+  echo "通用转发端口：单个端口按 /<协议>://<目标域名>/<路径> 把请求转发到目标站点。"
   echo "例如 https://proxy.example:33333/https://a.example/x 会转发到 https://a.example/x。"
+  echo "可选开启响应接口改写：把响应体里允许目标的绝对地址改写成经本端口的地址，"
+  echo "使目标返回的接口继续经本端口转发。"
   if [[ "$state" != absent ]]; then
     warn "已存在配置：${meta_path}（重建会覆盖当前参数）"
   fi
@@ -445,6 +598,10 @@ nx_forward_wizard() {
       fi
     fi
   fi
+  if [[ -n "$entry" ]]; then
+    warn "入口域名 ${entry} 同时用于 server_name、HTTPS 证书和响应接口改写的目标地址。"
+    warn "请确认客户端实际使用的地址就是它（含端口），否则改写后的接口地址可能不可达。"
+  fi
 
   read -rp "目标协议：1) 仅 https（默认） 2) http 和 https${current_protocols:+；回车保留 ${current_protocols}}: " input || return 10
   case "${input:-}" in
@@ -455,15 +612,46 @@ nx_forward_wizard() {
   esac
   [[ "$protocols" == https || "$protocols" == both ]] || { error "无效的目标协议选择。"; return 1; }
 
-  echo "目标允许列表：留空表示允许任意目标（等于开放代理）。"
+  echo "目标允许列表：必须明确填写；输入 * 表示允许任意目标（等于开放代理）。"
   read -rp "允许的目标域名（逗号分隔，支持 *.example.com${current_allow:+；回车保留 ${current_allow}}）: " input || return 10
-  allow_list="${input:-${current_allow:-*}}"
-  [[ -n "$allow_list" ]] || allow_list='*'
+  if [[ -z "$input" ]]; then
+    if [[ -n "$current_allow" ]]; then
+      allow_list="$current_allow"
+    else
+      error "目标允许列表不能留空：请填写允许的目标域名，或明确输入 * 允许任意目标。"
+      return 1
+    fi
+  else
+    allow_list="$input"
+  fi
   if [[ "$allow_list" == '*' ]]; then
     warn "开放代理：任何能访问本端口的人都可以借它访问任意外部站点。"
     confirm "确认允许转发到任意目标？" || { info "已取消。"; return 0; }
   else
     nx_forward_allow_regex "$allow_list" >/dev/null || return 1
+  fi
+
+  # Response URL rewriting (prefix mode capability): only the prefix mode can
+  # turn absolute URLs of the allowed targets back into this port's address.
+  # sub_filter matches literal text, so the allow list must be concrete.
+  body_rewrite=0
+  if [[ "$allow_list" == '*' ]] || ! nx_forward_rewrite_domains "$allow_list" >/dev/null 2>&1; then
+    echo "响应接口改写需要明确域名的允许列表（不支持 * 或 *.example.com 通配条目）；保持关闭。"
+  else
+    read -rp "响应接口改写（把响应体里允许目标的绝对 URL 改写成经本端口的地址，使返回的接口继续经本端口）1) 开启 2) 关闭（回车保留$( [[ "${current_rewrite:-0}" == 1 ]] && echo 开启 || echo 关闭 )）: " input || return 10
+    case "${input:-}" in
+      '') body_rewrite="${current_rewrite:-0}" ;;
+      1) body_rewrite=1 ;;
+      2) body_rewrite=0 ;;
+      *) error "无效的响应接口改写选择。"; return 1 ;;
+    esac
+    if [[ "$body_rewrite" == 1 ]] && ! nx_forward_sub_module_available; then
+      warn "当前 Nginx 未编译 http_sub_module（sub_filter），保持响应接口改写关闭；重新编译后可再开启。"
+      body_rewrite=0
+    fi
+    if [[ "$body_rewrite" == 1 && -z "$entry" ]]; then
+      warn "未配置入口域名：改写结果将是相对前缀 /https://目标/…（浏览器可正常解析，需要绝对地址的客户端可能不认）。"
+    fi
   fi
 
   printf '上游 TLS 校验：on 使用系统 CA，输入 CA PEM 绝对路径使用私有 CA，off 明确关闭（风险）。当前：%s%s\n' \
@@ -495,8 +683,8 @@ nx_forward_wizard() {
 
   read -rp "最大请求体（默认 ${current_limit:-64m}）: " input || return 10
   body_limit="${input:-${current_limit:-64m}}"
-  [[ "$body_limit" =~ ^[1-9][0-9]{0,4}[kKmMgG]?$ ]] || {
-    error "请求体上限不合法（例如 64m、10m、1g）。"
+  [[ "$body_limit" =~ ^(0|[1-9][0-9]{0,4}[kKmMgG]?)$ ]] || {
+    error "请求体上限不合法（0 表示不限制，或例如 64m、10m、1g）。"
     return 1
   }
 
@@ -521,6 +709,15 @@ nx_forward_wizard() {
   printf '上游 TLS 校验：%s%s\n' "$tls_verify" "${tls_ca:+ ${tls_ca}}"
   printf 'DNS resolver：%s\n' "$resolvers"
   printf '请求体上限：%s\n' "$body_limit"
+  if [[ "$body_rewrite" == 1 ]]; then
+    if [[ -n "$entry" ]]; then
+      printf '响应接口改写：开（%s/https://目标站点/…）\n' "$(nx_forward_rewrite_origin "$tls" "$entry" "$port")"
+    else
+      printf '响应接口改写：开（相对前缀 /https://目标站点/…）\n'
+    fi
+  else
+    printf '响应接口改写：关\n'
+  fi
   printf '访问示例：%s\n' "$(nx_forward_example_url "$tls" "$entry" "$port")"
   echo "========================================="
   confirm "确认写入并校验重载 Nginx？" || { info "已取消。"; return 0; }
@@ -528,7 +725,7 @@ nx_forward_wizard() {
   tmp_input="$(mktemp /tmp/nginxx-forward-XXXXXX)" || return 1
   trap 'rm -f "${tmp_input:-}"' RETURN
   if ! build_forward_proxy_conf "$port" "$tls" "$entry" "$protocols" "$allow_list" \
-      "$tls_verify" "$tls_ca" "$resolvers" "$body_limit" "$tmp_input"; then
+    "$tls_verify" "$tls_ca" "$resolvers" "$body_limit" "$tmp_input" "$body_rewrite"; then
     rm -f "$tmp_input"
     return 1
   fi
