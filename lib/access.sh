@@ -269,6 +269,20 @@ nx_access_set_policy_files() {
 nx_access_set_policy() { nx_transaction nx_access_set_policy_files "$@"; }
 nx_access_set_default_files() {
   [[ "$2" != *$'\n'* && "$2" != *$'\r'* ]] || return 1
+  local entry port
+  local -a entries=()
+  IFS=',' read -r -a entries <<< "$2"
+  for entry in "${entries[@]}"; do
+    [[ -z "$entry" ]] && continue
+    # Canonical socket form emitted by the parser: address:port, IPv6 in
+    # brackets. Validate now so a corrupt value cannot block every transaction.
+    [[ "$entry" =~ ^(\[[0-9A-Fa-f:]+\]|[0-9]{1,3}(\.[0-9]{1,3}){3}):([0-9]{1,5})$ ]] || {
+      nx_access_error "无效的默认入口 socket：$entry"
+      return 1
+    }
+    port="${BASH_REMATCH[3]}"
+    (( 10#$port >= 1 && 10#$port <= 65535 )) || { nx_access_error "无效的默认入口端口：$entry"; return 1; }
+  done
   nx_conf_path_allowed "$1" || return 1
   nx_access_assert_managed_site "$1" || return 1
   nx_access_metadata "$1" access_default "$2"
