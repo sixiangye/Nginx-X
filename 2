@@ -1,0 +1,1686 @@
+
+# ---------- 功能4：配置列表管理 ----------
+# A challenge-like business domain is not a helper. Legacy HTTP-01 helpers
+# have no dedicated metadata marker, so recognize only the exact generated body.
+nx_managed_conf_is_helper() {
+  local file="$1" base domain
+  base="${file##*/}"
+  case "$base" in
+    nginx_status.conf|00-websocket-map.conf|00-nx-domain-only.conf|00-nx-forward-proxy.conf) return 0 ;;
+    nginx_status.conf.*|00-websocket-map.conf.*|00-nx-domain-only.conf.*|00-nx-forward-proxy.conf.*)
+      [[ "$base" != *.conf ]]; return $? ;;
+    acme-challenge-*.conf)
+      domain="${base#acme-challenge-}"; domain="${domain%.conf}"
+      valid_domain "$domain" && nx_acme_helper_owned "$file" "$domain"
+      return $? ;;
+    acme-challenge-*.conf.*)
+      # A manually disabled helper may carry a suffix; remove only the final
+      # helper extension, not an earlier domain label such as .config.
+      domain="${base#acme-challenge-}"; domain="${domain%.conf.*}"
+      valid_domain "$domain" && nx_acme_helper_owned "$file" "$domain"
+      return $? ;;
+  esac
+  return 1
+}
+
+# A deleted imported site must not resurrect its unchanged source file on the
+# next import scan.  The key includes the canonical path and source bytes, so
+# a later edit intentionally makes the source discoverable again.
+nx_import_source_key() {
+  python3 - "$1" <<'PYIMPORTKEY'
+import hashlib, os, pathlib, sys
+path = pathlib.Path(sys.argv[1])
+real = os.path.realpath(path)
+with path.open('rb') as source:
+    data = source.read()
+print(hashlib.sha256(real.encode() + b'\0' + data).hexdigest())
+PYIMPORTKEY
+}
+
+nx_import_tombstone_contains() {
+  local key="$1" store="$CONF_DIR/.nx-import-tombstones"
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 2
+  ${SUDO} python3 - "$store" "$key" <<'PYTOMBSTONE'
+import os, re, stat, sys
+path, key = sys.argv[1:]
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+except FileNotFoundError:
+    sys.exit(1)
+except OSError:
+    sys.exit(2)
+try:
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1: sys.exit(2)
+    with os.fdopen(fd, encoding='ascii') as source: lines = source.read().splitlines()
+    if any(not re.fullmatch('[0-9a-f]{64}', line) for line in lines): sys.exit(2)
+    sys.exit(0 if key in lines else 1)
+except (OSError, UnicodeError):
+    sys.exit(2)
+PYTOMBSTONE
+}
+
+nx_import_tombstone_add() {
+  local key="$1" store="$CONF_DIR/.nx-import-tombstones" tmp
+  [[ "$key" =~ ^[0-9a-f]{64}$ ]] || return 1
+  if nx_import_tombstone_contains "$key"; then return 0; else
+    local tomb_rc=$?
+    [[ "$tomb_rc" == 1 ]] || return 1
+  fi
+  if [[ -e "$store" || -L "$store" ]]; then
+    [[ -f "$store" && ! -L "$store" ]] || { error "导入来源记录不是普通文件：$store"; return 1; }
+  fi
+  tmp="$(mktemp /tmp/nginxx-import-tombstones-XXXXXX)" || return 1
+  if [[ -f "$store" ]]; then
+    ${SUDO} cat -- "$store" > "$tmp" || { rm -f "$tmp"; return 1; }
+  fi
+  printf '%s\n' "$key" >> "$tmp" || { rm -f "$tmp"; return 1; }
+  ${SUDO} install -m 0600 "$tmp" "$store" || { rm -f "$tmp"; return 1; }
+  rm -f "$tmp"
+}
+
+# Backups and disabled source files must never be silently activated by import.
+nx_import_candidate_is_backup() {
+  case "${1##*/}" in
+    *.conf) return 1 ;;
+    *.conf.*|*.bak|*.old|*.orig|*.save|*.disabled|*~) return 0 ;;
+  esac
+  return 1
+}
+
+nx_import_identity_conflict() {
+  local candidate="$1" candidate_keys="$2" managed keys key
+  candidate_keys="$(awk -F'|' 'NF==2 {sub(/^.*:/,"",$2); print $1 "|" $2}' <<< "$candidate_keys")" || return 1
+  while IFS= read -r managed; do
+    [[ -f "$managed" && "$managed" != "$candidate" ]] || continue
+    keys="$(nx_conf_query keys "$managed")" || return 1
+    keys="$(awk -F'|' 'NF==2 {sub(/^.*:/,"",$2); print $1 "|" $2}' <<< "$keys")" || return 1
+    while IFS= read -r key; do
+      [[ -n "$key" ]] || continue
+      if grep -Fxq -- "$key" <<< "$candidate_keys"; then
+        error "同域名和监听端口的配置已由 Nginx-X 纳管：$managed"
+        return 2
+      fi
+    done <<< "$keys"
+  done < <(list_managed_conf_files 1)
+  return 0
+}
+
+list_managed_conf_files() {
+  local include_disabled="${1:-0}" file
+  while IFS= read -r file; do
+    nx_managed_conf_is_helper "$file" && continue
+    printf '%s\n' "$file"
+  done < <(
+    if [[ "$include_disabled" == "1" ]]; then
+      find "$CONF_DIR" -maxdepth 1 -type f \( -name '*.conf' -o -name '*.conf.*' \) \
+        -exec grep -l '^# managed_by=Nginx-X$' {} + 2>/dev/null | sort || true
+    else
+      find "$CONF_DIR" -maxdepth 1 -type f -name '*.conf' \
+        -exec grep -l '^# managed_by=Nginx-X$' {} + 2>/dev/null | sort || true
+    fi
+  )
+}
+
+list_all_conf_files() {
+  list_managed_conf_files 1 | xargs -r -n1 basename
+}
+
+print_conf_list() {
+  local i=1
+  local -a enabled_files disabled_files
+
+  # 二级列表：先显示已启用（.conf），再显示已停用（.bak/其他后缀）
+  mapfile -t enabled_files < <(list_managed_conf_files 0 | xargs -r -n1 basename)
+  mapfile -t disabled_files < <(list_managed_conf_files 1 | xargs -r -n1 basename | grep -E '\.conf\..+$' || true)
+
+  FILES=("${enabled_files[@]}" "${disabled_files[@]}")
+
+  if [[ ${#FILES[@]} -eq 0 ]]; then
+    warn "当前没有可管理的配置文件。你可以先去 [内部反代] 或 [外部反代] 创建一个站点。"
+    return 1
+  fi
+
+  echo "可管理配置列表："
+  local f domain ports tls policy status effective records state_file state
+  effective="不限域名"; domain_only_state_is_enabled && effective="仅域名访问"
+  # Invalid/unreadable shared (or legacy) state is not evidence of open access.
+  state_file="$DOMAIN_ONLY_STATE"
+  [[ -e "$state_file" || -L "$state_file" ]] || state_file="$STATE_DIR/domain-only.conf"
+  if [[ -e "$state_file" || -L "$state_file" ]]; then
+    state="$(cat "$state_file" 2>/dev/null)" || state=""
+    case "$state" in DOMAIN_ONLY=0|DOMAIN_ONLY=1) ;; *) effective="域名限制未知" ;; esac
+  fi
+  local -a paths=()
+  for f in "${FILES[@]}"; do paths+=("$CONF_DIR/$f"); done
+  records="$(nx_conf_query list "${paths[@]}")" || return 1
+  while IFS=$'\t' read -r f domain ports tls policy; do
+    f="${f##*/}"
+    case "$policy" in
+      inherit) policy="$effective" ;;
+      strict) policy="仅域名访问" ;;
+      open) policy="不限域名" ;;
+      *) policy="域名限制未知（无效策略）" ;;
+    esac
+    status="停用"; [[ "$f" == *.conf ]] && status="启用"
+    (( i == 1 )) || echo
+    printf '  %s) [%s] %s\n     %s | 端口 %s | %s\n' \
+      "$i" "$status" "${domain:-$f}" "${tls:-未知协议}" "${ports:-未知}" "$policy"
+    ((i+=1))
+  done <<< "$records"
+  return 0
+}
+
+# Hold no lock while waiting for input. Read one immutable snapshot and compare
+# its identity/bytes under the transaction lock immediately before publication.
+# Bash dynamically scopes these locals into the callback; ShellCheck cannot
+# model that callback boundary.
+# shellcheck disable=SC2030,SC2031
+nx_modify_with_snapshot() (
+  local callback="$1" file="${2:-}" stage
+  [[ -n "$file" ]] || { error "未指定配置文件。"; return 1; }
+  stage="$(mktemp -d /tmp/nginxx-modify-XXXXXXXX)" || return 1
+  NX_MODIFY_STAGE="$stage"
+  trap 'rm -rf -- "$NX_MODIFY_STAGE"' EXIT
+  nx_conf_snapshot "$CONF_DIR/$file" "$stage" || return 1
+  # Consumed by nested helpers and the transaction through Bash dynamic scope.
+  # shellcheck disable=SC2034
+  local NX_CAS_SOURCE="$CONF_DIR/$file" NX_CAS_DIR="$stage"
+  "$callback" "$file" "$stage/base"
+)
+
+modify_conf() { nx_modify_with_snapshot nx_modify_conf_from_snapshot "${1:-}"; }
+modify_external_conf() { nx_modify_with_snapshot nx_modify_external_from_snapshot "${1:-}"; }
+
+nx_modify_conf_from_snapshot() {
+  local file src mode base="$2"
+  file="${1:-}"
+  if [[ -z "$file" ]]; then
+    error "未指定配置文件。"
+    return 1
+  fi
+  src="${CONF_DIR}/${file}"
+
+  require_template_rebuild_safe "$base" "修改配置" || return 1
+
+  mode="$(conf_meta_get "$base" mode)"
+  if [[ "$mode" == "external" ]]; then
+    nx_modify_external_from_snapshot "$file" "$base"
+    return $?
+  fi
+
+  local current_domain current_listen current_backend current_mode new_mode
+  local new_domain new_listen new_backend tmp new_target
+
+  current_domain="$(extract_domain_from_conf "$base")"
+  current_listen="$(_extract_conf_meta "$base" | cut -d '|' -f2)"
+  current_backend="$(conf_meta_get "$base" backend_port)"
+  [[ -z "$current_listen" ]] && current_listen="80"
+  # 元数据缺失时从实际 proxy_pass 提取后端端口
+  if [[ -z "$current_backend" ]]; then
+    current_backend="$(extract_proxy_pass "$base" | sed -nE 's#^https?://127\.0\.0\.1:([0-9]+)(/.*)?$#\1#p')"
+  fi
+  if [[ -z "$current_backend" ]]; then
+    current_backend="$(extract_proxy_pass "$base" | sed -nE 's#^https?://localhost:([0-9]+)(/.*)?$#\1#p')"
+  fi
+  [[ -z "$current_backend" ]] && current_backend="3000"
+
+  read -rp "新的域名（当前 ${current_domain}）: " new_domain || return 10
+  [[ -z "$new_domain" ]] && new_domain="$current_domain"
+  if ! valid_server_name_input "$new_domain"; then
+    error "域名/IP 格式不合法。请输入可解析域名，或 IPv4 地址（例如 192.168.1.10）。"
+    return 1
+  fi
+
+  read -rp "新的监听端口（当前 ${current_listen}）: " new_listen || return 10
+  [[ -z "$new_listen" ]] && new_listen="$current_listen"
+  if ! valid_port "$new_listen"; then
+    error "监听端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  read -rp "新的后端端口（当前 ${current_backend}）: " new_backend || return 10
+  [[ -z "$new_backend" ]] && new_backend="$current_backend"
+  if ! valid_port "$new_backend"; then
+    error "后端端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  current_mode="$(conf_meta_get "$base" proxy_mode)"
+  [[ -n "$current_mode" ]] || current_mode="normal"
+  note "当前方案：$(external_mode_name "$current_mode")"
+  new_mode="$(select_external_mode "$current_mode" internal)" || return $?
+
+  # 监听端口占用检查（允许当前 nginx 使用旧配置的场景较复杂，这里采取严格策略）
+  if is_port_used_os "$new_listen"; then
+    warn "监听端口 ${new_listen} 当前被占用，可能导致冲突。"
+    if ! confirm "仍继续尝试修改？"; then
+      info "已取消修改。"
+      return 0
+    fi
+  fi
+
+  tmp="$(mktemp /tmp/nginxx-mod-"${new_domain}"-XXXXXX)"
+  trap 'rm -f "${tmp:-}"' RETURN
+  build_proxy_conf "$new_domain" "$new_listen" "$new_backend" "$tmp" "$new_mode" || return 1
+  nx_preserve_modify_tls "$base" "$tmp" "$new_domain" "$new_listen" || return 1
+  # HTTPS keeps the managed file's historical HTTP filename (for example,
+  # x17.xyz-80.conf now containing listen 443).  Re-saving unchanged identity
+  # must update that file in place: renaming it would make backend protection
+  # see the protected path as deleted and reject the transaction.  A real
+  # domain/port change still receives its canonical target and preserves the
+  # enabled/disabled suffix.
+  if [[ "$new_domain" == "$current_domain" && "$new_listen" == "$current_listen" ]]; then
+    new_target="$src"
+  else
+    new_target="$(conf_target_path "$new_domain" "$new_listen")"
+    # Any suffix after .conf denotes a disabled managed entry (the list
+    # intentionally supports .conf.* rather than only .conf.bak). Preserve
+    # that state when the identity changes; otherwise a parameter edit would
+    # silently re-enable the site.
+    [[ "$src" != *.conf ]] && new_target="${new_target}.bak"
+  fi
+  apply_conf_with_rollback "$tmp" "$new_target" "$src" || return 1
+  info "配置已修改，保留原协议与启停状态。"
+  rm -f "$tmp"
+
+}
+
+nx_modify_external_from_snapshot() {
+  local base="$2"
+  local file src current_domain current_listen current_upstream_url current_mode
+  local current_stream_upstream_url current_stream_upstream_urls current_source_site_url current_referer_url
+  local new_domain new_listen new_upstream_url new_mode new_stream_upstream_url new_stream_upstream_urls new_source_site_url new_referer_url
+  local tmp new_target tls_policy upstream_tls_verify upstream_ca_file
+  local input_stream="" input_source="" input_referer=""
+  local was_disabled=0
+
+  file="${1:-}"
+  src="${CONF_DIR}/${file}"
+  [[ -f "$src" ]] || {
+    error "配置文件不存在：${src}"
+    return 1
+  }
+
+  require_template_rebuild_safe "$base" "修改外部反代配置" || return 1
+
+  current_domain="$(extract_domain_from_conf "$base")"
+  current_listen="$(_extract_conf_meta "$base" | cut -d '|' -f2)"
+  current_upstream_url="$(conf_meta_get "$base" upstream_url)"
+  current_mode="$(conf_meta_get "$base" external_mode)"
+  current_stream_upstream_url="$(conf_meta_get "$base" stream_upstream_url)"
+  current_stream_upstream_urls="$(conf_meta_get "$base" stream_upstream_urls)"
+  current_source_site_url="$(conf_meta_get "$base" source_site_url)"
+  current_referer_url="$(conf_meta_get "$base" referer_url)"
+  upstream_tls_verify="$(conf_meta_get "$base" upstream_tls_verify)" || return 1
+  upstream_ca_file="$(conf_meta_get "$base" upstream_ca_file)" || return 1
+
+  [[ -z "$current_mode" ]] && current_mode="normal"
+  [[ -z "$current_listen" ]] && current_listen="80"
+  [[ -z "$current_source_site_url" ]] && current_source_site_url="$current_upstream_url"
+  [[ -z "$current_referer_url" && -n "$current_source_site_url" ]] && current_referer_url="$(default_referer_from_url "$current_source_site_url")"
+
+  [[ ! "$file" =~ \.conf$ ]] && was_disabled=1
+
+  read -rp "新的域名（当前 ${current_domain}）: " new_domain || return 10
+  [[ -z "$new_domain" ]] && new_domain="$current_domain"
+  if ! valid_server_name_input "$new_domain"; then
+    error "域名/IP 格式不合法。请输入可解析域名，或 IPv4 地址（例如 192.168.1.10）。"
+    return 1
+  fi
+
+  read -rp "新的监听端口（当前 ${current_listen}）: " new_listen || return 10
+  [[ -z "$new_listen" ]] && new_listen="$current_listen"
+  if ! valid_port "$new_listen"; then
+    error "监听端口不合法。请输入 1-65535 之间的数字。"
+    return 1
+  fi
+
+  read -rp "新的主上游 URL（当前 ${current_upstream_url}）: " new_upstream_url || return 10
+  [[ -z "$new_upstream_url" ]] && new_upstream_url="$current_upstream_url"
+  if ! valid_url "$new_upstream_url"; then
+    error "主上游 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+    return 1
+  fi
+
+  note "当前方案：$(external_mode_name "$current_mode")"
+  new_mode="$(select_external_mode "$current_mode")" || return $?
+
+  new_stream_upstream_url="$current_stream_upstream_url"
+  new_stream_upstream_urls="$current_stream_upstream_urls"
+  new_source_site_url="$current_source_site_url"
+  new_referer_url="$current_referer_url"
+
+  if [[ "$new_mode" =~ ^emby_ ]]; then
+    local current_stream_display="${current_stream_upstream_urls:-$current_stream_upstream_url}"
+    [[ -z "$current_stream_display" ]] && current_stream_display="未设置"
+    read -rp "新的推流节点 URL（多个可用英文逗号分隔，当前 ${current_stream_display}）: " input_stream || return 10
+    if [[ -n "$input_stream" ]]; then
+      if ! new_stream_upstream_urls="$(normalize_url_list "$input_stream")"; then
+        error "推流节点 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+        return 1
+      fi
+    elif [[ -n "$new_stream_upstream_urls" ]]; then
+      :
+    elif [[ -n "$new_stream_upstream_url" ]]; then
+      new_stream_upstream_urls="$new_stream_upstream_url"
+    else
+      error "推流节点 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+      return 1
+    fi
+
+    local -a _stream_urls
+    IFS='|' read -r -a _stream_urls <<< "$new_stream_upstream_urls"
+    new_stream_upstream_url="${_stream_urls[0]}"
+
+    read -rp "新的源站公开 URL（当前 ${current_source_site_url:-$new_upstream_url}）: " input_source || return 10
+    [[ -n "$input_source" ]] && new_source_site_url="$input_source"
+    [[ -z "$new_source_site_url" ]] && new_source_site_url="$new_upstream_url"
+    if ! valid_url "$new_source_site_url"; then
+      error "源站公开 URL 格式不合法。必须以 http:// 或 https:// 开头，且不含特殊字符。"
+      return 1
+    fi
+
+    read -rp "新的 Referer URL（当前 ${current_referer_url:-$(default_referer_from_url "$new_source_site_url")}) : " input_referer || return 10
+    [[ -n "$input_referer" ]] && new_referer_url="$input_referer"
+    [[ -z "$new_referer_url" ]] && new_referer_url="$(default_referer_from_url "$new_source_site_url")"
+  else
+    new_stream_upstream_url=""
+    new_stream_upstream_urls=""
+    new_source_site_url=""
+    new_referer_url=""
+  fi
+
+  if [[ "$new_domain" == "$current_domain" && "$new_listen" == "$current_listen" ]]; then
+    new_target="$src"
+  else
+    new_target="$(conf_target_path "$new_domain" "$new_listen")"
+    (( was_disabled == 0 )) || new_target="${new_target}.bak"
+  fi
+  tls_policy="$(nx_select_upstream_tls "$new_upstream_url" "$new_stream_upstream_urls" "${upstream_tls_verify:-on}" "$upstream_ca_file")" || return $?
+  IFS='|' read -r upstream_tls_verify upstream_ca_file <<< "$tls_policy"
+  tmp="$(mktemp /tmp/nginxx-external-mod-XXXXXX)" || return 1
+  trap 'rm -f "${tmp:-}"' RETURN
+  build_external_proxy_conf "$new_domain" "$new_listen" "$new_upstream_url" "$new_mode" "$tmp" "0" "$new_stream_upstream_url" "$new_source_site_url" "$new_referer_url" "$new_stream_upstream_urls" "$upstream_tls_verify" "$upstream_ca_file" || return 1
+  nx_preserve_modify_tls "$base" "$tmp" "$new_domain" "$new_listen" || return 1
+  apply_conf_with_rollback "$tmp" "$new_target" "$src" || return 1
+  info "配置已修改，保留原协议与启停状态。"
+  rm -f "$tmp"
+
+}
+
+config_status_summary() {
+  local file="$1" status="未知" domain="未知" ports="未知" tls="未知" policy="未知" row state state_file
+  if [[ -f "$file" ]]; then
+    case "$file" in *.conf) status="启用" ;; *.conf.*) status="停用" ;; esac
+  fi
+  if row="$(nx_conf_query list "$file" 2>/dev/null)"; then
+    IFS=$'\t' read -r _ domain ports tls policy <<< "$row"
+    case "$tls" in HTTPS) tls="已开启" ;; HTTP) tls="已关闭" ;; *) tls="未知" ;; esac
+    case "$policy" in
+      inherit)
+        state_file="$DOMAIN_ONLY_STATE"
+        [[ -e "$state_file" || -L "$state_file" ]] || state_file="$STATE_DIR/domain-only.conf"
+        state="DOMAIN_ONLY=0"
+        if [[ -e "$state_file" || -L "$state_file" ]]; then state="$(cat "$state_file" 2>/dev/null)" || state=""; fi
+        case "$state" in DOMAIN_ONLY=1) policy="仅域名访问" ;; DOMAIN_ONLY=0) policy="不限域名" ;; *) policy="未知" ;; esac ;;
+      strict) policy="仅域名访问" ;;
+      open) policy="不限域名" ;;
+      *) policy="未知" ;;
+    esac
+  fi
+  echo "站点状态摘要（读取当前配置，不代表运行/网络验证）"
+  printf '域名：%s\n状态：%s\nHTTPS：%s\n端口：%s\n域名限制：%s\n' "${domain:-未知}" "$status" "${tls:-未知}" "${ports:-未知}" "${policy:-未知}"
+  printf '配置文件：%s\n' "$file"
+}
+
+config_file_action_menu() {
+  local file="$1"
+
+  while true; do
+    clear
+    echo "========== 配置操作 =========="
+    config_status_summary "$CONF_DIR/$file"
+    echo "1) 启用配置"
+    echo "2) 停用配置"
+    echo "3) 修改参数"
+    echo "4) 编辑配置"
+    echo "5) 删除配置"
+    echo "6) 路径映射"
+    echo "7) 仅域名访问"
+    echo "8) HTTPS 开关"
+    echo "9) 站点检查"
+    echo "0) 返回上级"
+    echo "============================"
+    read -rp "请选择（0-9）: " c || return 0
+
+    case "$c" in
+      1) run_menu_action enable_conf "$file"; pause; return 0 ;;
+      2) run_menu_action disable_conf "$file"; pause; return 0 ;;
+      3) echo "修改参数：向导重建支持的站点参数。"; run_menu_action_paused modify_conf "$file"; return 0 ;;
+      4) echo "编辑配置：直接编辑当前配置文件。"; run_menu_action edit_conf_manual "$file"; pause; return 0 ;;
+      5) run_menu_action delete_conf "$file"; pause; return 0 ;;
+      6) run_menu_action_paused nx_home_menu "$CONF_DIR/$file" ;;
+      7) run_menu_action_paused nx_site_access_menu "$CONF_DIR/$file" ;;
+      8) run_menu_action_paused nx_site_https_menu "$CONF_DIR/$file" ;;
+      9) run_menu_action health_check_conf_file "$CONF_DIR/$file"; pause ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-9 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+config_manage_menu() {
+  require_nginx_installed || {
+    pause
+    return 0
+  }
+
+  while true; do
+    clear
+    echo "========== 配置列表管理 =========="
+    if ! print_conf_list; then
+      pause
+      return 0
+    fi
+    echo
+    echo "0) 返回上级"
+    echo "==============================="
+    read -rp "请选择（0-${#FILES[@]}）: " c || return 0
+
+    if [[ "$c" == "0" ]]; then
+      return 0
+    fi
+
+    if ! nx_menu_index "$c" "${#FILES[@]}"; then
+      warn "无效序号。请输入列表中存在的配置编号。"
+      pause
+      continue
+    fi
+
+    config_file_action_menu "${FILES[$((c-1))]}"
+  done
+}
+
+# ---------- 导入已有 nginx 配置 ----------
+
+# 扫描目录，返回未被 Nginx-X 管理的 .conf 文件（去重）
+_scan_unmanaged_confs() {
+  local -A seen seen_keys seen_inodes
+  local -a candidates=()
+  # 预建已纳管域名-端口索引（含停用的 .bak 等），用于去重
+  local -A managed_index
+  local _f key keys
+  for _f in "${CONF_DIR}"/*.conf "${CONF_DIR}"/*.conf.*; do
+    [[ -f "$_f" ]] || continue
+    grep -q '^# managed_by=Nginx-X$' "$_f" 2>/dev/null || continue
+    nx_managed_conf_is_helper "$_f" && continue
+    keys="$(nx_conf_query keys "$_f")" || continue
+    keys="$(awk -F'|' 'NF==2 {sub(/^.*:/,"",$2); print $1 "|" $2}' <<< "$keys")" || continue
+    while IFS= read -r key; do [[ -z "$key" ]] || managed_index["$key"]=1; done <<< "$keys"
+  done
+
+  local dirs=(
+    "$CONF_DIR"
+    "${NX_SITES_ENABLED_DIR:-/etc/nginx/sites-enabled}"
+    "${NX_SITES_AVAILABLE_DIR:-/etc/nginx/sites-available}"
+  )
+  local dir conf real_path source_key inode
+
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for conf in "$dir"/*.conf "$dir"/*; do
+      [[ -f "$conf" ]] || continue
+      nx_import_candidate_is_backup "$conf" && continue
+      # 跳过已纳管的
+      grep -q '^# managed_by=Nginx-X$' "$conf" 2>/dev/null && continue
+      # 跳过 Nginx-X 自己生成的辅助配置（状态页、WebSocket map、仅域名兜底、
+      # ACME 校验路由）。删除站点后保留的 acme-challenge-<域名>.conf 没有纳管头，
+      # 但它不是业务站点，导入会把已删除的站点“找回来”。
+      nx_managed_conf_is_helper "$conf" && continue
+      # 跳过 nginx 默认/状态配置
+      local base; base="$(basename "$conf")"
+      [[ "$base" == default || "$base" == default.conf || "$base" == default.conf.* || "$base" == nginx_status.conf || "$base" == 00-nx-domain-only.conf ]] && continue
+      # 通过 realpath 去重（sites-enabled 软链接 → sites-available）
+      real_path="$(realpath "$conf" 2>/dev/null || echo "$conf")"
+      nx_import_candidate_is_backup "$real_path" && continue
+      nx_managed_conf_is_helper "$real_path" && continue
+      [[ -n "${seen[$real_path]:-}" ]] && continue
+      seen["$real_path"]="$conf"
+      inode="$(stat -Lc '%d:%i' -- "$conf")" || continue
+      [[ -z "${seen_inodes[$inode]:-}" ]] || continue
+      seen_inodes["$inode"]=1
+      source_key="$(nx_import_source_key "$real_path")" || continue
+      if nx_import_tombstone_contains "$source_key"; then
+        continue
+      else
+        local tomb_rc=$?
+        [[ "$tomb_rc" == 1 ]] || { error "导入来源记录不可读取，已停止扫描：$CONF_DIR/.nx-import-tombstones" >&2; return 1; }
+      fi
+      # 检查已纳管（包括停用的）及本轮已列出的站点身份。
+      local duplicate=0
+      keys="$(nx_conf_query keys "$conf")" || continue
+      [[ -n "$keys" ]] || continue
+      keys="$(awk -F'|' 'NF==2 {sub(/^.*:/,"",$2); print $1 "|" $2}' <<< "$keys")" || continue
+      while IFS= read -r key; do
+        if [[ -n "$key" && ( -n "${managed_index[$key]:-}" || -n "${seen_keys[$key]:-}" ) ]]; then duplicate=1; fi
+      done <<< "$keys"
+      (( duplicate == 0 )) || continue
+      while IFS= read -r key; do [[ -z "$key" ]] || seen_keys["$key"]=1; done <<< "$keys"
+      candidates+=("$conf")
+    done
+  done
+  if (( ${#candidates[@]} )); then printf '%s\n' "${candidates[@]}"; fi
+  return 0
+}
+
+# 从现有 conf 中提取元数据
+_extract_conf_meta() {
+  nx_conf_query summary "$1"
+}
+
+validate_importable_conf() {
+  local conf="$1"
+  local servers locations
+
+  servers="$(conf_server_block_count "$conf")"
+  [[ -z "$servers" ]] && servers=0
+  if (( servers != 1 )); then
+    warn "跳过 ${conf}：检测到 ${servers} 个 server 块。"
+    warn "为避免误删/误改同文件中的其他站点，请先手动拆分为单 server 配置后再导入。"
+    return 1
+  fi
+
+  locations="$(nx_conf_query locations "$conf")" || return 1
+  [[ -z "$locations" ]] && locations=0
+  if (( locations > 2 )); then
+    warn "跳过 ${conf}：检测到多个 location，可能包含自定义业务规则。"
+    warn "当前导入会整文件纳管，后续修改/HTTPS 开关可能覆盖自定义规则；请手动拆分或使用 '编辑' 维护。"
+    return 1
+  fi
+
+  return 0
+}
+
+import_single_conf() {
+  local conf="$1"
+  local meta domain listen_port backend_url https_enabled mode
+  local target_name target_path tmp
+  local real_conf source_key candidate_keys
+
+  nx_import_candidate_is_backup "$conf" && { error "备份/停用文件不会自动启用，请先人工迁移为活动配置。"; return 1; }
+  nx_managed_conf_is_helper "$conf" && { error "辅助配置不是可导入的业务站点。"; return 1; }
+  real_conf="$(realpath -e -- "$conf")" || return 1
+  nx_import_candidate_is_backup "$real_conf" && { error "备份/停用来源不能通过链接导入。"; return 1; }
+  nx_managed_conf_is_helper "$real_conf" && { error "辅助配置不是可导入的业务站点。"; return 1; }
+  grep -q '^# managed_by=Nginx-X$' "$real_conf" && { error "该配置已由 Nginx-X 纳管。"; return 1; }
+  nx_assert_single_link "$real_conf" || return 1
+  source_key="$(nx_import_source_key "$real_conf")" || return 1
+  candidate_keys="$(nx_conf_query keys "$real_conf")" || return 1
+  nx_import_identity_conflict "$real_conf" "$candidate_keys" || return 1
+
+  meta="$(_extract_conf_meta "$conf")" || return 1
+  IFS='|' read -r domain listen_port backend_url https_enabled mode <<< "$meta"
+
+  validate_importable_conf "$conf" || return 1
+
+  if [[ -z "$domain" ]]; then
+    warn "跳过 ${conf}：无法识别 server_name。"
+    return 1
+  fi
+
+  # 目标文件名
+  target_name="${domain}-${listen_port}.conf"
+  target_path="${CONF_DIR}/${target_name}"
+  [[ ! -e "$target_path.bak" ]] || { error "同名停用站点已存在。"; return 1; }
+
+  # 构建元数据头
+  local meta_header
+  meta_header="# managed_by=Nginx-X"
+  meta_header+=$'\n'
+  meta_header+="# domain=${domain}"
+  meta_header+=$'\n'
+  meta_header+="# listen_port=${listen_port}"
+  meta_header+=$'\n'
+  meta_header+="# imported=true"
+  meta_header+=$'\n'
+  meta_header+="# import_source_key=${source_key}"
+  if [[ -n "$backend_url" ]]; then
+    local backend_port
+    backend_port="$(url_explicit_port "$backend_url")"
+    if [[ -n "$backend_port" ]]; then
+      meta_header+=$'\n'
+      meta_header+="# backend_port=${backend_port}"
+    fi
+    if [[ "$mode" == "external" ]]; then
+      meta_header+=$'\n'
+      meta_header+="# mode=external"
+      meta_header+=$'\n'
+      meta_header+="# upstream_url=${backend_url}"
+    fi
+  fi
+  if [[ "$https_enabled" == "true" ]]; then
+    meta_header+=$'\n'
+    meta_header+="# https_enabled=true"
+  fi
+  meta_header+=$'\n'
+
+  # 生成新配置（元数据头 + 原始内容）
+  tmp="$(mktemp /tmp/nginxx-import-XXXXXX)" || return 1
+  if ! printf '%s\n' "$meta_header" > "$tmp" || ! nx_conf_query metadata-drop "$real_conf" \
+      managed_by domain listen_port imported import_source_key backend_port mode upstream_url https_enabled >> "$tmp"; then
+    rm -f "$tmp"
+    return 1
+  fi
+
+  if [[ "$real_conf" == "${CONF_DIR}/"* ]]; then
+    if [[ "$real_conf" != "$target_path" && ( -e "$target_path" || -L "$target_path" ) ]]; then
+      rm -f "$tmp"; error "目标配置已存在，拒绝覆盖。"; return 1
+    fi
+    if ! nx_transaction nx_import_publish "$tmp" "$target_path" "$real_conf" "$source_key"; then
+      rm -f "$tmp"
+      return 1
+    fi
+  else
+    [[ ! -e "$target_path" ]] || { rm -f "$tmp"; error "目标配置已存在。"; return 1; }
+    local enabled_link link_target
+    for enabled_link in "${NX_SITES_ENABLED_DIR:-/etc/nginx/sites-enabled}"/*; do
+      [[ -L "$enabled_link" ]] || continue
+      link_target="$(realpath "$enabled_link" 2>/dev/null || true)"
+      if [[ "$link_target" == "$real_conf" ]]; then
+        rm -f "$tmp"
+        error "该配置通过事务目录外的 sites-enabled 链接启用；请先手动迁移到 ${CONF_DIR} 后导入。"
+        return 1
+      fi
+    done
+    if ! nx_transaction nx_import_publish "$tmp" "$target_path" "$real_conf" "$source_key"; then
+      rm -f "$tmp"
+      return 1
+    fi
+    note "原始文件保留在：${real_conf}（未修改外部启用链接）"
+  fi
+
+  rm -f "$tmp"
+  info "已导入：${domain} (${listen_port}) → ${target_path}"
+  return 0
+}
+
+import_existing_confs() {
+  local -a unmanaged
+  local scan
+  scan="$(_scan_unmanaged_confs)" || return 1
+  if [[ -n "$scan" ]]; then mapfile -t unmanaged <<< "$scan"; else unmanaged=(); fi
+
+  if [[ ${#unmanaged[@]} -eq 0 ]]; then
+    info "未发现需要导入的已有配置。"
+    return 0
+  fi
+
+  echo ""
+  info "发现 ${#unmanaged[@]} 个未纳管的 Nginx 配置："
+  echo ""
+
+  local conf meta domain listen_port rest imported=0 failed=0
+  for conf in "${unmanaged[@]}"; do
+    meta="$(_extract_conf_meta "$conf")" || return 1
+    IFS='|' read -r domain listen_port rest <<< "$meta"
+    [[ -z "$domain" ]] && domain="(无法识别)"
+
+    echo "  → ${conf}"
+    echo "    域名: ${domain}  端口: ${listen_port}"
+    if confirm "    是否导入此配置？"; then
+      if import_single_conf "$conf"; then
+        ((imported+=1))
+      else
+        failed=1
+      fi
+    else
+      info "    已跳过。"
+    fi
+    echo ""
+  done
+
+  if [[ $imported -gt 0 ]]; then
+    info "共导入 ${imported} 个配置。"
+  fi
+  return "$failed"
+}
+
+# 安装完成后自动检测并提示导入
+auto_import_after_install() {
+  local -a unmanaged
+  local scan
+  scan="$(_scan_unmanaged_confs)" || return 1
+  if [[ -n "$scan" ]]; then mapfile -t unmanaged <<< "$scan"; else unmanaged=(); fi
+  [[ ${#unmanaged[@]} -eq 0 ]] && return 0
+
+  echo ""
+  info "检测到 ${#unmanaged[@]} 个已有的 Nginx 配置尚未纳入管理。"
+  if confirm "是否立即导入到 Nginx-X？"; then
+    import_existing_confs
+  else
+    info "已跳过。你可以稍后在 [配置管理 → 导入已有配置] 中手动导入。"
+  fi
+}
+
+# ---------- DNS 服务器管理 ----------
+valid_dns_address() {
+  python3 - "$1" <<'PYDNS'
+import ipaddress, sys
+try:
+    value = sys.argv[1]
+    if "%" in value:
+        raise ValueError("scope is not supported")
+    ipaddress.ip_address(value)
+except ValueError:
+    sys.exit(1)
+PYDNS
+}
+
+write_system_dns() {
+  local target="$1" ns1="$2" ns2="${3:-}" stage backup
+  [[ "$target" == /* && "$target" != */ ]] || return 1
+  [[ ! -d "$target" ]] || { error "DNS 目标不能是目录：$target"; return 1; }
+  valid_dns_address "$ns1" || return 1
+  [[ -z "$ns2" ]] || valid_dns_address "$ns2" || return 1
+  # Stage beside the destination: failed install/rename never unlinks the original.
+  stage="$(${SUDO} mktemp "${target}.stage.XXXXXX")" || return 1
+  backup="$(${SUDO} mktemp -d "${target}.backup.XXXXXX")" || { ${SUDO} rm -f "$stage"; return 1; }
+  if [[ -e "$target" || -L "$target" ]]; then
+    if ! ${SUDO} cp -a "$target" "$backup/resolv.conf"; then
+      ${SUDO} rm -f "$stage"; ${SUDO} rmdir "$backup"; return 1
+    fi
+  fi
+  local tmp
+  tmp="$(mktemp)" || { ${SUDO} rm -f "$stage"; ${SUDO} rm -rf "$backup"; return 1; }
+  if ! (
+    printf '# Generated by Nginx-X\nnameserver %s\n' "$ns1" || return 1
+    if [[ -n "$ns2" ]]; then printf 'nameserver %s\n' "$ns2" || return 1; fi
+  ) > "$tmp"; then
+    rm -f "$tmp"; ${SUDO} rm -f "$stage"
+    error "DNS 内容准备失败；原文件/链接未替换，备份：$backup"
+    return 1
+  fi
+  if ! install_managed_file "$tmp" "$stage" || ! nx_move_replace "$stage" "$target"; then
+    rm -f "$tmp"; ${SUDO} rm -f "$stage"
+    error "写入失败；原文件/链接未替换，备份：$backup"
+    return 1
+  fi
+  rm -f "$tmp"
+  note "原 DNS 文件/链接备份：$backup"
+}
+
+dns_setup_menu() {
+  local resolv_path="${NX_RESOLV_CONF:-/etc/resolv.conf}"
+  while true; do
+    clear
+    echo "========== 系统 DNS 设置 =========="
+    echo "当前 DNS 配置："
+    if [[ -f "$resolv_path" ]]; then
+      { grep -E '^nameserver' "$resolv_path" 2>/dev/null || true; } | while read -r line; do
+        echo "  ${line}"
+      done
+    else
+      echo "  (未找到 ${resolv_path})"
+    fi
+    echo ""
+    echo "预设 DNS："
+    echo "1) Google      (8.8.8.8 + 8.8.4.4)"
+    echo "2) Cloudflare  (1.1.1.1 + 1.0.0.1)"
+    echo "3) 阿里 DNS    (223.5.5.5 + 223.6.6.6)"
+    echo "4) 腾讯 DNS    (119.29.29.29)"
+    echo "5) 自定义输入"
+    echo "0) 返回上级"
+    echo "================================"
+    read -rp "请选择（0-5）: " c || return 0
+
+    local ns1="" ns2=""
+
+    case "$c" in
+      1) ns1="8.8.8.8"; ns2="8.8.4.4" ;;
+      2) ns1="1.1.1.1"; ns2="1.0.0.1" ;;
+      3) ns1="223.5.5.5"; ns2="223.6.6.6" ;;
+      4) ns1="119.29.29.29"; ns2="" ;;
+      5)
+        read -rp "请输入首选 DNS: " ns1 || return 0
+        [[ -z "$ns1" ]] && { error "DNS 不能为空。"; pause; continue; }
+        read -rp "请输入备用 DNS (可留空): " ns2 || return 0
+        ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-5 之间的菜单编号。"; pause; continue ;;
+    esac
+
+    if ! valid_dns_address "$ns1" || { [[ -n "$ns2" ]] && ! valid_dns_address "$ns2"; }; then
+      error "DNS 必须是有效的 IPv4 或 IPv6 地址。"
+      pause
+      continue
+    fi
+
+    if [[ -z "$ns1" ]]; then
+      continue
+    fi
+
+    # 保护现有系统：检测 resolv.conf 是否被系统服务托管（systemd-resolved / resolvconf / NetworkManager 等）。
+    # 直接覆盖它的目标会在服务下次重新生成时恢复，也会破坏系统 DNS 管理。
+    local managed_by=""
+    if [[ -L "$resolv_path" ]]; then
+      local link_target
+      link_target="$(readlink -f "$resolv_path" 2>/dev/null || readlink "$resolv_path")"
+      case "$link_target" in
+        */systemd/resolve/*) managed_by="systemd-resolved" ;;
+        */resolvconf/*)      managed_by="resolvconf" ;;
+        */NetworkManager/*)  managed_by="NetworkManager" ;;
+        *)                   managed_by="symlink -> ${link_target}" ;;
+      esac
+    elif check_cmd systemctl && systemctl is-active --quiet systemd-resolved 2>/dev/null; then
+      managed_by="systemd-resolved (active)"
+    elif check_cmd resolvconf; then
+      managed_by="resolvconf"
+    fi
+
+    if [[ -n "$managed_by" ]]; then
+      warn "检测到 ${resolv_path} 由 ${managed_by} 接管。"
+      warn "直接覆盖会被系统重写，且可能破坏现有 DNS 服务。"
+      warn "建议通过对应服务配置修改 DNS（如 systemd-resolved / netplan / NetworkManager）。"
+      if ! confirm "确认仍要直接覆写 ${resolv_path}？"; then
+        info "已取消。"
+        pause
+        continue
+      fi
+    fi
+
+    if ! write_system_dns "$resolv_path" "$ns1" "$ns2"; then
+      error "DNS 更新失败，原配置已保留。"
+      pause
+      continue
+    fi
+
+    info "DNS 已更新为：${ns1}${ns2:+ + ${ns2}}"
+    warn "注意：${resolv_path} 可能在系统重启或 DHCP 续租后被覆盖。"
+    pause
+  done
+}
+
+config_entry_menu() {
+  while true; do
+    clear
+    echo "========== 配置管理 =========="
+    echo "1) 内部反代"
+    echo "2) 外部反代"
+    echo "3) 配置列表"
+    echo "4) 导入已有配置"
+    echo "5) 系统DNS设置"
+    echo "6) 通用转发端口（一个端口反代任意域名）"
+    echo "0) 返回上级"
+    echo "=============================="
+    read -rp "请选择（0-6）: " c || return 0
+
+    case "$c" in
+      1) run_menu_action_paused add_reverse_proxy ;;
+      2) run_menu_action_paused add_external_url_proxy ;;
+      3) config_manage_menu ;;
+      4) run_menu_action import_existing_confs; pause ;;
+      5) dns_setup_menu ;;
+      6) nx_forward_menu ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-6 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+# ---------- 功能5：证书管理（acme.sh） ----------
+
+# --- DNS-01 配置 ---
+extract_domain_from_conf() {
+  local meta
+  meta="$(nx_conf_query summary "$1")" || return 1
+  printf '%s\n' "${meta%%|*}"
+}
+
+conf_https_enabled() {
+  local meta tls
+  meta="$(nx_conf_query summary "$1")" || return 1
+  IFS='|' read -r _ _ _ tls _ <<< "$meta"
+  [[ "$tls" == true ]]
+}
+
+enable_https_from_config_list() {
+  local -a confs
+  local idx conf_file domain row tls_status
+
+  mapfile -t confs < <(list_managed_conf_files 0)
+  if [[ ${#confs[@]} -eq 0 ]]; then
+    warn "未找到可启用 HTTPS 的配置文件。"
+    return 1
+  fi
+
+  echo "请选择要开启 HTTPS 的配置（开启后 HTTP 会跳转到 HTTPS）："
+  for i in "${!confs[@]}"; do
+    domain="未知"; tls_status="未知"
+    if row="$(nx_conf_query list "${confs[$i]}" 2>/dev/null)"; then
+      IFS=$'\t' read -r _ domain _ tls_status _ <<< "$row"
+      case "$tls_status" in HTTPS) tls_status="已开启" ;; HTTP) tls_status="已关闭" ;; *) tls_status="未知" ;; esac
+    fi
+    printf '  %s) 域名：%s\n     文件：%s\n     HTTPS：%s\n' "$((i+1))" "$domain" "$(basename "${confs[$i]}")" "$tls_status"
+  done
+  echo "  0) 返回上级"
+  read -rp "请选择（0-${#confs[@]}）: " idx || return 10
+
+  if [[ "$idx" == "0" ]]; then
+    return 10
+  fi
+  if ! nx_menu_index "$idx" "${#confs[@]}"; then
+    error "无效序号。请输入列表中存在的配置编号。"
+    return 1
+  fi
+
+  conf_file="${confs[$((idx-1))]}"
+  domain="$(extract_domain_from_conf "$conf_file")"
+
+  note "已选择配置：$(basename "$conf_file")"
+
+  if conf_https_enabled "$conf_file"; then
+    info "当前配置已启用 HTTPS，无需重复操作：$(basename "$conf_file")"
+    return 0
+  fi
+
+  if ! confirm "当前配置未启用 HTTPS，是否立即启用？"; then
+    info "已取消启用 HTTPS。"
+    return 10
+  fi
+
+  if [[ ! -f "${SSL_DIR}/${domain}/fullchain.pem" || ! -f "${SSL_DIR}/${domain}/privkey.pem" ]]; then
+    warn "检测到域名 ${domain} 还没有可用证书，准备自动申请。"
+
+    if ! ensure_email_interactive; then
+      error "邮箱未设置，无法自动申请证书。"
+      return 1
+    fi
+
+    local selected_cert_mode
+    selected_cert_mode="$(select_cert_mode_interactive)" || return $?
+    if ! issue_cert_for_domain "$domain" "$selected_cert_mode"; then
+      error "证书申请失败，无法继续启用 HTTPS。请检查域名解析、端口放行或 DNS API 配置。"
+      return 1
+    fi
+  fi
+
+  if enable_https_for_conf_file "$domain" "$conf_file"; then
+    info "操作完成：HTTPS 已启用。"
+  else
+    error "操作失败：HTTPS 启用未成功。"
+    return 1
+  fi
+}
+
+enable_https_for_domain_value() {
+  # 参数：域名（若同域名存在多个配置，将提示选择）
+  local domain="$1"
+  local -a matches
+  local idx conf_file
+
+  mapfile -t matches < <(list_confs_by_meta_domain "$domain")
+
+  if [[ ${#matches[@]} -eq 0 ]]; then
+    error "未找到该域名对应配置：${domain}"
+    return 1
+  elif [[ ${#matches[@]} -eq 1 ]]; then
+    conf_file="${matches[0]}"
+  else
+    echo "检测到多个同域名配置，请选择："
+    for i in "${!matches[@]}"; do
+      echo "  $((i+1))) $(basename "${matches[$i]}")"
+    done
+    read -rp "请选择（1-${#matches[@]}）: " idx || return 10
+    if ! nx_menu_index "$idx" "${#matches[@]}"; then
+    error "无效序号。请输入列表中存在的配置编号。"
+      return 1
+    fi
+    conf_file="${matches[$((idx-1))]}"
+  fi
+
+  enable_https_for_conf_file "$domain" "$conf_file"
+}
+
+domain_only_conf_path() {
+  echo "${CONF_DIR}/00-nx-domain-only.conf"
+}
+
+nginx_supports_ssl_reject_handshake() {
+  local v
+  v="$(nginx_local_version)"
+  if [[ -z "$v" ]]; then
+    return 1
+  fi
+  # Distribution builds append a label (for example "1.18.0 (Ubuntu)").
+  # Compare the numeric version against the first release with this directive.
+  v="${v%% *}"
+  ! version_gt "1.19.4" "$v"
+}
+
+domain_only_list_exposed_ports() {
+  local p line addr hex src
+  local -a nginx_ports=()
+
+  # 1) 已管理的站点配置里的监听端口
+  while IFS= read -r _ p; do
+    [[ -n "$p" ]] && nginx_ports+=("$p")
+  done < <(domain_only_collect_ports)
+
+  # 2) nginx 实际生效配置的全部 listen 端口（包含未被本工具接管的配置）
+  if check_cmd nginx; then
+    while IFS= read -r line; do
+      p="$(printf '%s\n' "$line" | sed -nE 's/^[[:space:]]*listen[[:space:]]+(\[[^]]*\]:)?([0-9]+)([[:space:]][^;]*)?;.*$/\2/p')"
+      [[ -n "$p" ]] && nginx_ports+=("$p")
+    done < <(nginx -T 2>/dev/null | grep -E '^[[:space:]]*listen[[:space:]]' || true)
+  fi
+
+  local -A ngx=() seen=()
+  local x
+  for x in ${nginx_ports[@]+"${nginx_ports[@]}"}; do
+    ngx["$x"]=1
+  done
+  ngx["22"]=1   # SSH 不属于本功能范围（菜单说明已声明不受影响）
+
+  # 3) 收集本机所有 TCP 监听端口（回退链与 nginx_port_listening 一致）
+  local -a all_listening=()
+  if check_cmd ss; then
+    while IFS= read -r lp; do
+      case "$lp" in 127.*|'[::1]':*|'::1:'*) continue ;; esac
+      p="${lp##*:}"
+      [[ "$p" =~ ^[0-9]+$ ]] && all_listening+=("$p")
+    done < <(ss -lntH 2>/dev/null | awk 'NR>0 {print $4}')
+  elif check_cmd netstat; then
+    while IFS= read -r lp; do
+      case "$lp" in 127.*|'[::1]':*|'::1:'*) continue ;; esac
+      p="${lp##*:}"
+      [[ "$p" =~ ^[0-9]+$ ]] && all_listening+=("$p")
+    done < <(netstat -lnt 2>/dev/null | awk 'NR>2 {print $4}')
+  else
+    for src in /proc/net/tcp /proc/net/tcp6; do
+      [[ -r "$src" ]] || continue
+      while IFS= read -r pair; do
+        [[ -z "$pair" ]] && continue
+        addr="${pair%%:*}"
+        hex="${pair##*:}"
+        # 只统计通配地址（0.0.0.0 / ::）；绑定具体回环地址的条目已在下方 case 外过滤
+        case "$addr" in
+          00000000|00000000000000000000000000000000) ;;
+          *) continue ;;
+        esac
+        [[ "$hex" =~ ^[0-9A-Fa-f]+$ ]] || continue
+        p=$(( 16#$hex ))
+        all_listening+=("$p")
+      done < <(awk 'NR>1 {print $2}' "$src" 2>/dev/null)
+    done
+  fi
+
+  local -a exposed=()
+  for p in ${all_listening[@]+"${all_listening[@]}"}; do
+    [[ -n "${ngx[$p]:-}" || -n "${seen[$p]:-}" ]] && continue
+    seen["$p"]=1
+    exposed+=("$p")
+  done
+  (( ${#exposed[@]} )) && printf '%s\n' "${exposed[@]}" | sort -n
+  return 0
+}
+
+# 尽力识别端口对应的进程名（ss -p 需要 root；BusyBox ss 不支持则为空）
+domain_only_port_process() {
+  local p="$1"
+  ss -lntpH 2>/dev/null | awk -v port="$p" '$4 ~ ":"port"$"' | head -n1 \
+    | sed -nE 's/.*users:\(\("([^"]+)".*/\1/p'
+}
+
+domain_only_warn_exposed_ports() {
+  local -a exposed=()
+  local x pname
+  while IFS= read -r x; do
+    [[ -n "$x" ]] && exposed+=("$x")
+  done < <(domain_only_list_exposed_ports)
+  (( ${#exposed[@]} )) || return 0
+
+  warn "检测到以下非 Nginx 入口端口存在非回环监听，可能绕过仅域名访问（防火墙及外网可达性未知）："
+  for x in ${exposed[@]+"${exposed[@]}"}; do
+    pname="$(domain_only_port_process "$x")"
+    if [[ -n "$pname" ]]; then
+      warn "  端口 ${x}（${pname}）可能被 IP:端口 直连"
+    else
+      warn "  端口 ${x} 可能被 IP:端口 直连"
+    fi
+  done
+  warn "如需限制直连，请自行将后端绑定 127.0.0.1 或用防火墙限制来源，并保留 Nginx 可访问后端。"
+}
+
+certificate_preparation_status() {
+  if ! python3 - "$EMAIL_CONF" "$DNS_CONF" <<'PYPREP'
+import pathlib, re, shlex, sys
+
+def read_fields(filename, allowed):
+    path = pathlib.Path(filename)
+    try:
+        text = path.read_text()
+    except FileNotFoundError:
+        if path.is_symlink(): return None
+        return {}
+    except (OSError, UnicodeError):
+        return None
+    fields = {}
+    for line in text.splitlines():
+        if not line.strip() or line.lstrip().startswith('#'): continue
+        key, sep, raw = line.partition('=')
+        if not sep or key not in allowed or key in fields: return None
+        # Read data only. Never source/eval credentials or accept shell expansion.
+        if any(c in raw for c in '$`;'): return None
+        try: values = shlex.split(raw)
+        except ValueError: return None
+        if len(values) != 1: return None
+        fields[key] = values[0]
+    return fields
+
+email = read_fields(sys.argv[1], {'ACME_EMAIL'})
+dns = read_fields(sys.argv[2], {'DNS_PROVIDER', 'DNS_KEY1', 'DNS_KEY2'})
+e = '未知'
+if email is not None:
+    value = email.get('ACME_EMAIL', '')
+    e = '已设置' if re.fullmatch(r'[^@\s]+@[^@\s]+\.[^@\s]+', value) else ('未设置' if not value else '未知')
+d = '未知'
+if dns is not None:
+    provider = dns.get('DNS_PROVIDER', '')
+    known = {'cf','dp','ali','he','gd','hw','aws','google','cloudflare','dnspod','alidns','he.net','godaddy','huaweicloud','route53','gcp'}
+    if not any(dns.values()): d = '未配置'
+    elif provider in known:
+        ready = bool(dns.get('DNS_KEY1')) and (provider in {'cf','cloudflare'} or bool(dns.get('DNS_KEY2')))
+        d = '已配置' if ready else '未配置'
+print('准备状态：ACME邮箱 ' + e + ' | DNS API ' + d)
+PYPREP
+  then
+    echo '准备状态：ACME邮箱 未知 | DNS API 未知'
+  fi
+  echo '仅检查本地配置，未验证凭据有效性。'
+}
+
+cert_menu() {
+  require_nginx_installed || {
+    pause
+    return 0
+  }
+
+  while true; do
+    clear
+    echo "========== 证书管理（acme.sh） =========="
+    certificate_preparation_status
+    echo "1) 设置邮箱"
+    echo "2) 申请证书（HTTP-01）"
+    echo "3) 配置 DNS API"
+    echo "4) 申请证书（DNS-01）"
+    echo "5) 证书列表"
+    echo "6) 开启站点HTTPS"
+    echo "0) 返回上级"
+    echo "========================================"
+    read -rp "请选择（0-6）: " c || return 0
+
+    case "$c" in
+      1) run_menu_action_paused set_acme_email ;;
+      2) run_menu_action_paused issue_cert ;;
+      3) run_menu_action_paused setup_dns_api ;;
+      4) run_menu_action_paused issue_cert_dns_interactive ;;
+      5) cert_list_menu ;;
+      6) run_menu_action_paused enable_https_for_domain ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-6 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+# ---------- 功能6：流量统计与状态 ----------
+realtime_info_menu() {
+  while true; do
+    clear
+    echo "========== 系统信息 =========="
+    if ! system_info_panel; then
+      warn "部分系统信息无法读取，仍可选择下方实时监控功能。"
+    fi
+    echo "========== 运行状态 =========="
+    echo "1) 实时监控"
+    echo "2) 流量统计"
+    echo "3) 站点检查"
+    echo "0) 返回上级"
+    echo "============================="
+    read -rp "请选择（0-3）: " c || return 0
+
+    case "$c" in
+      1) run_menu_action show_nginx_realtime_status ;;
+      2) run_menu_action show_traffic_stats ;;
+      3) run_menu_action site_health_menu ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-3 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+# ---------- 功能7：卸载 ----------
+uninstall_script_only() {
+  nx_backend_uninstall_guard || return 1
+  note "将执行：卸载当前已登记的 nx 安装入口。"
+  warn "同时清理当前账户邮箱设置；保留 Nginx、站点配置、证书及日志，脚本源码目录不自动删除。"
+  if ! confirm "确认继续卸载本脚本？"; then
+    info "已取消。"
+    return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  fi
+
+  local installed_bin
+  installed_bin="$(installed_script_target)" || return 1
+  ${SUDO} rm -f "$installed_bin" || return 1
+  info "已移除：${installed_bin}"
+
+  # 2) 清理脚本目录下运行状态文件
+  rm -f "$EMAIL_CONF" 2>/dev/null || true
+
+  # 3) 给出手动删除路径（仅当不在系统通用 bin 目录），避免误导用户去清理 /usr/local/bin
+  local dir_to_remove
+  dir_to_remove="$(realpath "$SCRIPT_DIR")"
+  if [[ -n "$dir_to_remove" && "$dir_to_remove" != "/" ]]; then
+    if [[ "$dir_to_remove" == "/usr/local/bin" || "$dir_to_remove" == "/usr/local/bin/"* ]]; then
+      :
+    else
+      warn "脚本目录未自动删除，请按需手动清理：${dir_to_remove}"
+    fi
+  fi
+
+  info "本脚本卸载完成。"
+  exit 0
+}
+
+uninstall_nginx_only() {
+  nx_backend_uninstall_guard || return 1
+  local pkg
+  pkg="$(detect_pkg_mgr)"
+  warn "将卸载 Nginx 软件包；保留配置、证书和日志供恢复。"
+  confirm "确认继续卸载 Nginx？" || return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  if check_cmd systemctl; then
+    ${SUDO} systemctl stop nginx || { error "停止失败，已取消卸载。"; return 1; }
+  elif check_cmd rc-service; then
+    ${SUDO} rc-service nginx stop || return 1
+  else
+    ${SUDO} service nginx stop || return 1
+  fi
+  case "$pkg" in
+    apt) ${SUDO} apt-get remove -y nginx || return 1 ;;
+    dnf|yum) ${SUDO} "$pkg" remove -y nginx || return 1 ;;
+    apk) ${SUDO} apk del nginx || return 1 ;;
+    opkg) ${SUDO} opkg remove nginx || return 1 ;;
+    *) error "未知包管理器，未清理任何目录。"; return 1 ;;
+  esac
+  hash -r
+  if check_cmd nginx; then
+    error "仍检测到 Nginx 可执行文件，请检查其他安装来源；配置已保留。"
+    return 1
+  fi
+  info "Nginx 软件包已卸载，配置、证书及日志已保留。"
+}
+
+uninstall_acme_only() {
+  uninstall_acme_locked "${1:-online}"
+}
+uninstall_acme_locked() {
+  local owned
+  owned="$(nx_acme_owned_domains)" || return 1
+  warn "将卸载当前账户 acme.sh、邮箱及 DNS 配置；其他账户证书保留。"
+  warn "将删除当前账户证书：${owned:-（无）}"
+  if [[ ${1:-online} == offline ]]; then
+    warn "Nginx 已移除：离线清理不校验/重载；保留配置中的证书引用不会自动修复，重新安装前须处理。"
+  else
+    warn "仍引用这些证书的站点需先停用；应用失败会恢复证书和原续期调度。"
+  fi
+  if ! confirm "确认继续卸载 Acme？"; then
+    info "已取消。"
+    return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  fi
+
+  if ! confirm "这是高风险操作，是否再次确认卸载 Acme？"; then
+    info "已取消。"
+    return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  fi
+
+  # The helper rechecks ownership/references under both locks, snapshots the
+  # entire account and original scheduler, and restores them together on error.
+  nx_acme_uninstall_account "${1:-online}" || return 1
+
+  info "Acme 及相关配置已清理完成。"
+}
+
+uninstall_all() {
+  warn "将卸载本脚本、Nginx 软件包和 Acme；Nginx 配置/日志保留。"
+  warn "该操作会清理当前账户 acme.sh、邮箱/DNS 配置及归属证书和脚本入口；其他账户证书保留。"
+  warn "组合卸载分阶段执行，后续失败不恢复已卸载的软件；恢复 HTTPS 前需重新部署证书。"
+  if ! confirm "确认继续全部卸载？"; then
+    info "已取消。"
+    return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  fi
+
+  if ! confirm "这是最高风险操作，是否再次确认全部卸载？"; then
+    info "已取消。"
+    return "${NX_UNINSTALL_CANCEL_RC:-0}"
+  fi
+
+  # Only composite orchestration distinguishes cancellation from completion;
+  # standalone menus retain their normal successful-cancel behavior.
+  # shellcheck disable=SC2034
+  local parent_cancel_rc="${NX_UNINSTALL_CANCEL_RC:-0}"
+  local NX_UNINSTALL_CANCEL_RC=2
+  local phase_rc
+  if uninstall_nginx_only; then :; else
+    phase_rc=$?
+    [[ $phase_rc == 2 ]] && return "$parent_cancel_rc"
+    return "$phase_rc"
+  fi
+  # Also refuse alternative installations left behind by the package manager.
+  if check_cmd nginx; then
+    error "Nginx 仍已安装，已停止全部卸载；证书与脚本保留。"
+    return 1
+  fi
+  if uninstall_acme_only offline; then :; else
+    phase_rc=$?
+    [[ $phase_rc == 2 ]] && return "$parent_cancel_rc"
+    return "$phase_rc"
+  fi
+  uninstall_script_only
+}
+
+uninstall_menu() {
+  local NX_UNINSTALL_CANCEL_RC=10
+  while true; do
+    clear
+    echo "========== 卸载 =========="
+    echo "1) 卸载管理脚本"
+    echo "2) 卸载Nginx"
+    echo "3) 卸载当前账户ACME"
+    echo "4) 组合卸载"
+    echo "0) 返回上级"
+    echo "=========================="
+    read -rp "请选择（0-4）: " c || return 0
+
+    case "$c" in
+      1) run_menu_action_paused uninstall_script_only ;;
+      2) run_menu_action_paused uninstall_nginx_only ;;
+      3) run_menu_action_paused uninstall_acme_only ;;
+      4) run_menu_action_paused uninstall_all ;;
+      0) return 0 ;;
+      *) warn "无效输入。请输入 0-4 之间的菜单编号。"; pause ;;
+    esac
+  done
+}
+
+# ---------- 菜单 ----------
+banner() {
+  clear
+  echo "${APP_NAME} v${APP_VERSION}"
+  echo "========================================"
+}
+
+# Fetch an explicit branch and prove ancestry before touching source or entry.
+nx_git_sync() {
+  local repo="$1" branch="$2" head target current upstream counts ahead behind dirty
+  if ! ${SUDO} git -C "$repo" fetch --no-tags origin "+refs/heads/$branch:refs/remotes/origin/$branch"; then
+    echo '[ERROR] fetch 失败；未安装，保留原源码和入口。' >&2; return 1
+  fi
+  head="$(${SUDO} git -C "$repo" rev-parse HEAD)" || return 1
+  target="$(${SUDO} git -C "$repo" rev-parse "refs/remotes/origin/$branch^{commit}")" || return 1
+  current="$(${SUDO} git -C "$repo" symbolic-ref --quiet --short HEAD)" || current=detached
+  upstream="$(${SUDO} git -C "$repo" rev-parse --abbrev-ref '@{upstream}' 2>/dev/null)" || upstream=none
+  dirty="$(${SUDO} git -C "$repo" status --porcelain --untracked-files=all)" || return 1
+  counts="$(${SUDO} git -C "$repo" rev-list --left-right --count "$head...$target")" || return 1
+  read -r ahead behind <<< "$counts"
+  if [[ -n "$dirty" || "$current" != "$branch" || "$upstream" != "origin/$branch" || "$ahead" != 0 ]]; then
+    printf '[ERROR] 源码同步拒绝：HEAD=%s target=%s ahead=%s behind=%s branch=%s upstream=%s dirty=%s\n' \
+      "$head" "$target" "$ahead" "$behind" "$current" "$upstream" "${dirty:+yes}" >&2
+    echo '可能存在本地提交/分叉/远端回退。请先备份并确认以上目标 SHA，再人工精确同步；不会自动 reset 或丢弃修改。' >&2
+    return 1
+  fi
+  if [[ "$head" != "$target" ]]; then
+    ${SUDO} git -C "$repo" merge --ff-only "$target" || return 1
+  fi
+  [[ "$(${SUDO} git -C "$repo" rev-parse HEAD)" == "$target" && -z "$(${SUDO} git -C "$repo" status --porcelain --untracked-files=all)" ]] || return 1
+  printf '[INFO] 源码已核对远端目标：%s\n' "$target"
+}
+
+# The worker contains only update functions/values, never the menu or a live
+# source path (the repository may change while it runs).
+nx_update_publish() {
+  local work_dir="$1" target_bin="$2" source_repo="$3"
+  if [[ -n "$work_dir" ]]; then
+    nx_git_sync "$work_dir" "$REPO_BRANCH" || return 1
+  elif [[ -e "$source_repo" || -L "$source_repo" ]]; then
+    error "安装目录存在但不是 Git 仓库，已保留：$source_repo"
+    return 1
+  else
+    if ! ${SUDO} git clone -b "$REPO_BRANCH" "$REPO_URL" "$source_repo"; then
+      error "克隆仓库失败。"
+      return 1
+    fi
+    work_dir="$source_repo"
+  fi
+
+  # 对比更新前后内容：无变化则提示已最新并返回菜单，不重启
+  local bin_md5_before=""
+  if [[ -f "$target_bin" ]] && check_cmd md5sum; then
+    bin_md5_before="$(md5sum "$target_bin" 2>/dev/null | awk '{print $1}')"
+  fi
+
+  ${SUDO} env TARGET_BIN="$target_bin" bash "${work_dir}/install.sh" --no-run || return 1
+
+  local bin_md5_after=""
+  if check_cmd md5sum; then
+    bin_md5_after="$(md5sum "$target_bin" 2>/dev/null | awk '{print $1}')"
+  fi
+
+  if [[ -n "$bin_md5_before" && "$bin_md5_before" == "$bin_md5_after" ]]; then
+    return 10
+  fi
+
+  return 0
+}
+
+update_script() {
+  local target_bin source_repo work_dir="" cur_remote job rc=0 hungup=0
+  target_bin="$(installed_script_target)" || return 1
+  source_repo="${NX_INSTALLED_REPO:-$REPO_INSTALL_DIR}"
+  local cmd
+  for cmd in git python3 flock; do
+    check_cmd "$cmd" || { error "更新需要 $cmd，请先安装。"; return 1; }
+  done
+  if [[ -e "$source_repo/.git" ]]; then
+    work_dir="$source_repo"
+    cur_remote="$(${SUDO} git -C "$work_dir" remote get-url origin 2>/dev/null || true)"
+    if [[ -n "$cur_remote" && "$cur_remote" != "$REPO_URL" ]]; then
+      warn "当前仓库 remote 与内置 REPO_URL 不一致：$cur_remote"
+      confirm "仍从本地 remote 拉取（保留现有配置）？" || return 0
+    fi
+  fi
+  # Authorize elevation while the caller still owns the terminal. Workers use
+  # sudo -n only: a disconnected worker must never wait for a password.
+  if [[ -n "$SUDO" ]]; then ${SUDO} -v || return 1; fi
+  job="$(${SUDO} mktemp -d /tmp/nginxx-update-XXXXXXXX)" || return 1
+  ${SUDO} chmod 0700 "$job" || return 1
+  (
+    umask 077
+    printf '#!/usr/bin/env bash\nset -uo pipefail\ntrap "" INT HUP\n'
+    printf 'GREEN=%q\nYELLOW=%q\nRED=%q\nBLUE=%q\nNC=%q\n' "$GREEN" "$YELLOW" "$RED" "$BLUE" "$NC"
+    declare -f nx_git_sync nx_update_publish check_cmd info warn error note
+    printf 'SUDO=%q\nREPO_URL=%q\nREPO_BRANCH=%q\n' "${SUDO:+sudo -n}" "$REPO_URL" "$REPO_BRANCH"
+    printf 'nx_update_publish %q %q %q\n' "$work_dir" "$target_bin" "$source_repo"
+  ) | ${SUDO} tee "$job/worker.sh" >/dev/null || return 1
+  ${SUDO} chmod 0600 "$job/worker.sh" || return 1
+  local saved_int saved_hup
+  saved_int="$(trap -p INT)"; saved_hup="$(trap -p HUP)"
+  trap ':' INT
+  trap 'hungup=1' HUP
+  note "后台更新交接已安排；日志/状态：$job（关键期 Ctrl+C 不取消更新）"
+  # Python is only a launcher/waiter; its child has a new session, no tty,
+  # private output and an inherited lock. It cannot start an interactive menu.
+  if (trap '' INT HUP; ${SUDO} python3 - "$job" "$target_bin" "$source_repo" <<'PYWORKER'
+import fcntl, os, signal, stat, subprocess, sys
+job, target, repo = sys.argv[1:]
+os.umask(0o077)
+signal.signal(signal.SIGINT, signal.SIG_IGN)
+signal.signal(signal.SIGHUP, signal.SIG_IGN)
+# Installation parent is trusted, but existing lock symlinks are not.
+try:
+    locks = []
+    for path in sorted(set([os.path.realpath(repo) + '.update.lock', target + '.update.lock'])):
+        fd = os.open(path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise RuntimeError('unsafe update lock')
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locks.append(fd)
+except (OSError, RuntimeError) as e:
+    print('更新锁失败（可能已有更新）：' + str(e), file=sys.stderr)
+    sys.exit(1)
+# The detached monitor owns the lock through completion and records a final
+# state even when the original foreground waiter has been terminated.
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(r)
+    os.setsid()
+    null = os.open(os.devnull, os.O_RDONLY)
+    os.dup2(null, 0); os.close(null)
+    def notify(message):
+        try: os.write(w, message)
+        except BrokenPipeError: pass
+    with open(job + '/log', 'ab', buffering=0) as log:
+        os.dup2(log.fileno(), 1); os.dup2(log.fileno(), 2)
+        try:
+            child = subprocess.Popen(['bash', job + '/worker.sh'], stdin=subprocess.DEVNULL)
+            notify(b'STARTED\n')
+            result = child.wait()
+        except Exception as e:
+            print(str(e), flush=True); result = 1
+        with open(job + '/status.tmp', 'w') as status:
+            status.write(str(result) + '\n')
+        os.replace(job + '/status.tmp', job + '/status')
+        for lock in locks: os.close(lock)
+        notify(('DONE:' + str(result) + '\n').encode())
+    os._exit(0)
+os.close(w)
+for fd in locks: os.close(fd)
+with os.fdopen(r) as stream:
+    started = stream.readline().strip()
+    if started != 'STARTED': sys.exit(1)
+    print('更新助手已启动（已脱离终端）', flush=True)
+    done = stream.readline().strip()
+os.waitpid(pid, 0)
+sys.exit(int(done[5:]) if done.startswith('DONE:') else 1)
+PYWORKER
+  ) then rc=0; else rc=$?; fi
+  ${SUDO} cat "$job/log" 2>/dev/null || true
+  trap - INT HUP
+  [[ -z "$saved_int" ]] || eval "$saved_int"
+  [[ -z "$saved_hup" ]] || eval "$saved_hup"
+  # HUP means the original tty/session must not be reused, even if isatty
+  # temporarily still reports true. No EOF menu spinning after disconnect.
+  if [[ "$hungup" == 1 ]]; then NX_UPDATE_HUP=1; return 129; fi
+  if [[ "$rc" == 10 ]]; then info "源码已核对远端；安装产物未变化（${target_bin}）。"; return 0; fi
+  if [[ "$rc" != 0 ]]; then error "更新失败；旧入口保留。查看 ${SUDO:+sudo }cat $job/log 和 $job/status"; return "$rc"; fi
+  info "脚本已更新到最新版本（${target_bin}）。"
+  if [[ "${NX_IN_MENU:-0}" == 1 && -t 0 && -t 1 ]]; then
+    note "正在自动加载新版 nx..."
+    local restore_execfail=0 restore_errexit=0
+    shopt -q execfail || restore_execfail=1
+    [[ "$-" == *e* ]] && restore_errexit=1
+    shopt -s execfail
+    set +e
+    # Same foreground process/session and tty: no shell competing for input.
+    # shellcheck disable=SC2093
+    exec "$target_bin" "${NX_ORIGINAL_ARGS[@]}"
+    rc=$?
+    [[ "$restore_execfail" == 0 ]] || shopt -u execfail
+    [[ "$restore_errexit" == 0 ]] || set -e
+    printf 'exec failed: %s (rc=%s)\n' "$target_bin" "$rc" | ${SUDO} tee -a "$job/log" >/dev/null || true
+    error "重启新版本失败：$target_bin；请手动运行该入口恢复，日志：$job/log"
+    return "$rc"
+  fi
+  note "重新启动 nx 后生效。"
+}
+
+main_menu() {
+  echo "1) 安装升级"
+  echo "2) 配置管理"
+  echo "3) 证书管理"
+  echo "4) 运行状态"
+  echo "5) 卸载"
+  echo "0) 退出脚本"
+  echo "========================================"
+}
+
+main() {
+  ensure_runtime_dependencies || return 1
+  ensure_dirs
+  ensure_websocket_map || return 1
+  nx_migrate_certificate_renewal || warn "现有证书续期迁移未完成，请检查后重新启动菜单。"
+
+  while true; do
+    banner
+    main_menu
+    read -rp "请选择（0-5）: " choice || return 0
+
+    case "$choice" in
+      1)
+        local menu_rc=0
+        install_upgrade_menu || menu_rc=$?
+        [[ "$menu_rc" != 129 ]] || return 129
+        [[ "$menu_rc" != 11 ]] || return 0
+        ;;
+      2) config_entry_menu ;;
+      3) cert_menu ;;
+      4) realtime_info_menu ;;
+      5) uninstall_menu ;;
+      0) info "已退出 ${APP_NAME}。"; exit 0 ;;
+      *) warn "无效输入，请输入主菜单中的编号（0-5）。"; pause ;;
+    esac
+  done
+}
+
+# All modules load before an update can change the repository on disk.
+# Pre-module releases copied only nx.sh to the installed executable. Recover
+# from that exact legacy update using the matching, already-pulled repository.
+# Never source modules of a different revision or download code during recovery.
+if [[ ! -r "${NX_LIB_DIR:-${SCRIPT_DIR}/lib}/transactions.sh" ]]; then
+  nx_legacy_source="${BASH_SOURCE[0]}"
+  if [[ -r "${REPO_INSTALL_DIR}/tools/build-bundle.sh" &&
+        -r "${REPO_INSTALL_DIR}/install.sh" &&
+        -f "${REPO_INSTALL_DIR}/nx.sh" ]] &&
+      cmp -s "$nx_legacy_source" "${REPO_INSTALL_DIR}/nx.sh"; then
+    if ${SUDO} env TARGET_BIN="$nx_legacy_source" INSTALL_DIR="$REPO_INSTALL_DIR" \
+        bash "${REPO_INSTALL_DIR}/install.sh" --no-run; then
+      if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+        exec bash "$nx_legacy_source" "$@"
+      else
+        # shellcheck disable=SC1090
+        source "$nx_legacy_source"
+        return $?
+      fi
+    fi
+    error "旧版更新迁移失败，请从仓库重新运行 install.sh。"
+    if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; else return 1; fi
+  fi
+fi
+NX_LIB_DIR="${NX_LIB_DIR:-${SCRIPT_DIR}/lib}"
+for nx_module in dependencies repositories templates certificates transactions access https diagnostics backend forward; do
+  if [[ ! -r "${NX_LIB_DIR}/${nx_module}.sh" ]]; then
+    error "缺少模块：${NX_LIB_DIR}/${nx_module}.sh，请重新运行 install.sh。"
+    if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; else return 1; fi
+  fi
+  # shellcheck disable=SC1090
+  source "${NX_LIB_DIR}/${nx_module}.sh"
+done
+unset nx_module
+
+if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
+  case "${1:-}" in
+    --help|-h) echo "Usage: nx (interactive Nginx-X manager)" ;;
+    *) main ;;
+  esac
+fi
