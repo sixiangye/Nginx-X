@@ -1,6 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# Bash 4.4 is the supported floor: set -u with empty arrays, namerefs and the
+# transaction/ACME code all rely on it. Fail early with one clear line instead
+# of an unexplained "unbound variable" deep inside a mutation.
+if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) )); then
+  printf '[错误] 需要 Bash 4.4 或更高版本（当前 %s）。\n' "$BASH_VERSION" >&2
+  exit 1
+fi
+
 # ==============================
 # Nginx-X: Nginx 自动化管理脚本
 # 支持：Ubuntu / Debian / CentOS / Alpine / OpenWrt
@@ -15,9 +23,9 @@ NC='\033[0m'
 
 # ---------- 全局变量 ----------
 APP_NAME="Nginx-X"
-APP_VERSION="3.4.23"
+APP_VERSION="3.4.26"
 # Alpine 的 nginx 把 server 配置放在 http.d，其他系统用 conf.d
-if [[ -f /etc/nginx/http.d ]] || [[ -d /etc/nginx/http.d ]]; then
+if [[ -d /etc/nginx/http.d ]]; then
   CONF_DIR="/etc/nginx/http.d"
 else
   CONF_DIR="/etc/nginx/conf.d"
@@ -34,7 +42,7 @@ EMAIL_CONF="${STATE_DIR}/email.conf"
 # shellcheck disable=SC2034
 DNS_CONF="${STATE_DIR}/dns.conf"
 DOMAIN_ONLY_STATE="${DOMAIN_ONLY_STATE:-$CONF_DIR/.nx-access-state}"
-REPO_URL="https://github.com/sixiangye/Nginx-X.git"
+REPO_URL="https://github.com/Xiuyixx/Nginx-X.git"
 REPO_BRANCH="main"
 REPO_INSTALL_DIR="${REPO_INSTALL_DIR:-/opt/Nginx-X}"
 
@@ -42,6 +50,37 @@ SUDO=""
 if [[ ${EUID:-$(id -u)} -ne 0 ]]; then
   SUDO="sudo"
 fi
+
+# Portable atomic replace for a file target. GNU mv -T (never treat the target
+# as a directory) is unavailable on BusyBox; once the target is proven not to
+# be a real directory, the two-argument form is equivalent. Callers pass file
+# paths only, so a directory target is a programming error, not a destination.
+# nx_move_file runs as the caller; nx_move_replace goes through ${SUDO}.
+nx_move_file() {
+  local src="$1" dst="$2"
+  [[ -e "$src" || -L "$src" ]] || { error "移动源不存在：${src}"; return 1; }
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    error "拒绝用文件覆盖目录：${dst}"
+    return 1
+  fi
+  if mv -fT -- "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  mv -f -- "$src" "$dst"
+}
+
+nx_move_replace() {
+  local src="$1" dst="$2"
+  [[ -e "$src" || -L "$src" ]] || { error "移动源不存在：${src}"; return 1; }
+  if [[ -d "$dst" && ! -L "$dst" ]]; then
+    error "拒绝用文件覆盖目录：${dst}"
+    return 1
+  fi
+  if ${SUDO} mv -fT -- "$src" "$dst" 2>/dev/null; then
+    return 0
+  fi
+  ${SUDO} mv -f -- "$src" "$dst"
+}
 
 # ---------- 输出函数 ----------
 info() { echo -e "${GREEN}[成功]${NC} $*"; }
@@ -518,11 +557,6 @@ ensure_websocket_map() {
   [[ -f "$NGINX_MAIN_CONF" ]] || return 0
   local map_conf="${CONF_DIR}/00-websocket-map.conf"
 
-  # Skip if nginx is not installed yet (no nginx.conf)
-  if [[ ! -f "$NGINX_MAIN_CONF" ]]; then
-    return 0
-  fi
-
   # The same parser plans and renders edits; dry-run happens before the
   # transaction so an existing custom map never causes a gratuitous reload.
   local map_state
@@ -591,7 +625,7 @@ disable_default_conf_if_exists() {
       error "默认配置备份已存在，拒绝覆盖：$disabled_conf"
       return 1
     fi
-    ${SUDO} mv -T "$default_conf" "$disabled_conf" || return 1
+    nx_move_replace "$default_conf" "$disabled_conf" || return 1
     info "已自动停用默认配置：${default_conf} -> ${disabled_conf}"
   fi
 }
@@ -604,6 +638,25 @@ detect_os_id() {
   else
     echo "unknown"
   fi
+}
+
+# lsb_release is not guaranteed on minimal images; /etc/os-release carries the
+# same codename and is always present on the distributions we support.
+nx_os_codename() {
+  local codename=""
+  if check_cmd lsb_release; then
+    codename="$(lsb_release -cs 2>/dev/null || true)"
+    if [[ -n "$codename" ]]; then
+      printf '%s\n' "$codename"
+      return 0
+    fi
+  fi
+  if [[ -r /etc/os-release ]]; then
+    # shellcheck disable=SC1091
+    codename="$(. /etc/os-release 2>/dev/null; printf '%s' "${VERSION_CODENAME:-}")"
+  fi
+  [[ -n "$codename" ]] || return 1
+  printf '%s\n' "$codename"
 }
 
 detect_pkg_mgr() {
@@ -667,7 +720,7 @@ setup_chinese_locale() {
           echo 'LANG=zh_CN.UTF-8' | ${SUDO} tee -a /etc/environment >/dev/null
         fi
         export LANG=zh_CN.UTF-8
-        LC_ALL=zh_CN.UTF-8
+        export LC_ALL=zh_CN.UTF-8
         info "中文 locale (zh_CN.UTF-8) 设置完成。"
       else
         warn "musl-locales 安装失败，跳过中文 locale 设置。"
@@ -684,18 +737,19 @@ setup_chinese_locale() {
 }
 
 nginx_local_version() {
-  if ! check_cmd nginx; then
+  local bin="${NX_NGINX_BIN:-${NGINX_BIN:-nginx}}"
+  if ! check_cmd "$bin"; then
     echo ""
     return
   fi
-  nginx -v 2>&1 | sed -E 's#^nginx version: nginx/##' || echo ""
+  "$bin" -v 2>&1 | sed -E 's#^nginx version: nginx/##' || echo ""
 }
 
 nginx_latest_version_online() {
   # 使用 Nginx 官网下载页中的 stable 区块获取最新稳定版版本号
   # 说明：部分环境可能无法访问 nginx.org（网络/IPv6/DNS/证书链等）。
   # 该函数失败时应返回空字符串，由上层决定回退策略。
-  local latest page
+  local latest page version best=""
 
   page="$(curl -fsSL --connect-timeout 4 --max-time 8 \
     -A 'Nginx-X version-check' \
@@ -703,14 +757,21 @@ nginx_latest_version_online() {
 
   latest="$(printf '%s' "$page" | awk '
     /Stable version/ {in_stable=1; next}
-    in_stable && /Mainline version/ {in_stable=0}
+    /(Mainline|Legacy) version/ {in_stable=0}
     in_stable {
       while (match($0, /nginx-[0-9]+\.[0-9]+\.[0-9]+/)) {
         print substr($0, RSTART + 6, RLENGTH - 6)
         $0 = substr($0, RSTART + RLENGTH)
       }
     }
-  ' | sort -V | tail -n1 || true)"
+  ' || true)"
+
+  # Pick the maximum without sort -V (unavailable on some BusyBox builds).
+  while IFS= read -r version; do
+    [[ -n "$version" ]] || continue
+    if [[ -z "$best" ]] || version_gt "$version" "$best"; then best="$version"; fi
+  done <<< "$latest"
+  latest="$best"
 
   echo "$latest"
 }
@@ -788,8 +849,24 @@ escape_ere() {
 }
 
 version_gt() {
-  # 若 $1 > $2 返回 0
-  [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | tail -n1)" == "$1" && "$1" != "$2" ]]
+  # 若 $1 > $2 返回 0。纯 Bash 实现：不依赖 sort -V（BusyBox 未必支持），
+  # 否则不可用时恒假会让 "支持某 nginx 版本" 的判断 fail-open。
+  local IFS=.
+  local -a a=() b=()
+  local i n x y
+  read -r -a a <<< "$1"
+  read -r -a b <<< "$2"
+  n=${#a[@]}
+  (( ${#b[@]} > n )) && n=${#b[@]}
+  for ((i = 0; i < n; i++)); do
+    x="${a[i]:-0}"
+    y="${b[i]:-0}"
+    [[ "$x" =~ ^[0-9]+$ ]] || x=0
+    [[ "$y" =~ ^[0-9]+$ ]] || y=0
+    (( 10#$x > 10#$y )) && return 0
+    (( 10#$x < 10#$y )) && return 1
+  done
+  return 1
 }
 
 # ---------- 功能1：安装与初始化 ----------
@@ -820,7 +897,7 @@ install_nginx_official() {
     apt)
       nx_install_repository_dependencies apt || return 1
 
-      nx_install_repository "$pkg" "$os_id" "$(lsb_release -cs)" "" "" || return 1
+      nx_install_repository "$pkg" "$os_id" "$(nx_os_codename)" "" "" || return 1
       ;;
     dnf|yum)
       if [[ "$os_id" != "centos" && "$os_id" != "rhel" && "$os_id" != "rocky" && "$os_id" != "almalinux" ]]; then
@@ -1039,7 +1116,7 @@ upgrade_nginx_smart() {
     info "Nginx 已平滑升级完成。"
   else
     error "升级后配置校验失败，请检查。备份目录：${backup_dir}"
-    ${SUDO} nginx -t || true
+    ${SUDO} "${NX_NGINX_BIN:-${NGINX_BIN:-nginx}}" -t || true
     return 1
   fi
 }
@@ -1108,7 +1185,7 @@ valid_domain() {
     [[ "$label" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
   done
 
-  [[ "${labels[-1]}" =~ ^[A-Za-z]{2,63}$ ]]
+  [[ "${labels[${#labels[@]}-1]}" =~ ^[A-Za-z]{2,63}$ ]]
 }
 
 valid_ipv4_host() {
@@ -1157,6 +1234,11 @@ valid_url() {
   [[ "$url" == *"'"* ]] && return 1
   [[ "$url" == *'`'* ]] && return 1
   [[ "$url" == *'$'* ]] && return 1
+  # "|" joins/splits the multi-upstream list: a single URL must never contain
+  # it. Userinfo (@) and quotes are unsupported and would be mis-parsed.
+  [[ "$url" == *'|'* ]] && return 1
+  [[ "$url" == *'@'* ]] && return 1
+  [[ "$url" == *'"'* ]] && return 1
   return 0
 }
 
@@ -1183,10 +1265,15 @@ nginx_port_listening() {
       return 0
     fi
   fi
-  # 兜底：直接解析 /proc/net/tcp（本地地址列为十六进制，如 00000000:0050）
-  local hex
+  # 兜底：直接解析 /proc/net/tcp 与 tcp6（本地地址列为十六进制，如 00000000:0050），
+  # 只认 LISTEN 状态（0A），避免把 TIME_WAIT/已建立连接误判为监听。
+  local hex file
   hex="$(printf '%04X' "$p")"
-  grep -qiE ":${hex}[[:space:]]+00000000:0000" /proc/net/tcp 2>/dev/null
+  for file in /proc/net/tcp /proc/net/tcp6; do
+    [[ -r "$file" ]] || continue
+    awk -v hex="$hex" 'NR > 1 { split($2, a, ":"); if (toupper(a[2]) == hex && $4 == "0A") { found = 1 } } END { exit !found }' "$file" && return 0
+  done
+  return 1
 }
 
 port_has_ssl_listener() {
@@ -1342,6 +1429,9 @@ url_host() {
   url="${url%%/*}" # authority
   url="${url%%\?*}"
   url="${url%%#*}"
+  # Userinfo (user:pass@) is rejected by valid_url; strip it defensively so a
+  # stray value can never be reported as the host.
+  url="${url##*@}"
 
   if [[ "$url" == \[*\]* ]]; then
     # If no port, authority may look like: [2001:db8::1]
@@ -2127,6 +2217,7 @@ nx_modify_external_from_snapshot() {
   local current_stream_upstream_url current_stream_upstream_urls current_source_site_url current_referer_url
   local new_domain new_listen new_upstream_url new_mode new_stream_upstream_url new_stream_upstream_urls new_source_site_url new_referer_url
   local tmp new_target tls_policy upstream_tls_verify upstream_ca_file
+  local input_stream="" input_source="" input_referer=""
   local was_disabled=0
 
   file="${1:-}"
@@ -2635,7 +2726,7 @@ write_system_dns() {
     error "DNS 内容准备失败；原文件/链接未替换，备份：$backup"
     return 1
   fi
-  if ! install_managed_file "$tmp" "$stage" || ! ${SUDO} mv -fT "$stage" "$target"; then
+  if ! install_managed_file "$tmp" "$stage" || ! nx_move_replace "$stage" "$target"; then
     rm -f "$tmp"; ${SUDO} rm -f "$stage"
     error "写入失败；原文件/链接未替换，备份：$backup"
     return 1
@@ -3502,7 +3593,7 @@ if [[ ! -r "${NX_LIB_DIR:-${SCRIPT_DIR}/lib}/transactions.sh" ]]; then
   fi
 fi
 NX_LIB_DIR="${NX_LIB_DIR:-${SCRIPT_DIR}/lib}"
-for nx_module in dependencies repositories templates certificates transactions access https diagnostics backend; do
+for nx_module in dependencies repositories templates certificates transactions access https diagnostics backend forward; do
   if [[ ! -r "${NX_LIB_DIR}/${nx_module}.sh" ]]; then
     error "缺少模块：${NX_LIB_DIR}/${nx_module}.sh，请重新运行 install.sh。"
     if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then exit 1; else return 1; fi
