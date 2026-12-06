@@ -8,7 +8,7 @@ if (( BASH_VERSINFO[0] < 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] < 4) ))
   exit 1
 fi
 
-REPO_URL="https://github.com/Xiuyixx/Nginx-X.git"
+REPO_URL="https://github.com/sixiangye/Nginx-X.git"
 REPO_BRANCH="main"
 INSTALL_DIR="${INSTALL_DIR:-/opt/Nginx-X}"
 TARGET_BIN="${TARGET_BIN:-/usr/local/bin/nx}"
