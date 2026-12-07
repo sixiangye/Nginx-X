@@ -30,13 +30,13 @@
 ### 一键安装（推荐）
 
 ```bash
-bash -c "$(curl -fsSL https://raw.githubusercontent.com/Xiuyixx/Nginx-X/main/install.sh)"
+bash -c "$(curl -fsSL https://raw.githubusercontent.com/sixiangye/Nginx-X/main/install.sh)"
 ```
 
 ### 手动安装
 
 ```bash
-git clone https://github.com/Xiuyixx/Nginx-X.git
+git clone https://github.com/sixiangye/Nginx-X.git
 cd Nginx-X
 bash install.sh
 ```
