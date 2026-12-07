@@ -293,7 +293,7 @@ nx_access_set_default() { nx_transaction nx_access_set_default_files "$@"; }
 # provides rollback for publication errors and nginx validation/reload failures.
 nx_access_sync_files() {
   local stage file policy defaults name rows socket ssl def _server _names line
-  local -A required=() tls=() plain=() occupied=() managed=()
+  local -A required=() tls=() plain=() occupied=() implicit=() managed=()
   local -a files=() metadata=()
   local index=0 inherited=open
   stage="$(mktemp -d)" || return 1
@@ -343,6 +343,10 @@ nx_access_sync_files() {
       if [[ "$def" == 1 ]]; then
         if [[ -n "${occupied[$socket]:-}" ]]; then rm -rf "$stage"; nx_access_error "与现有 default_server 冲突: $socket"; return 1; fi
         occupied["$socket"]="$file"
+      elif [[ " ${_names} " == *" _ "* ]]; then
+        # 外部管理的 server（例如 sing-box 订阅片段）用 server_name _ 承担该
+        # 端口的隐式默认入口；再生成 default_server 兜底会改变其路由语义。
+        implicit["$socket"]="$file"
       fi
     done <<< "$rows"
   done
@@ -351,6 +355,10 @@ nx_access_sync_files() {
   if ((${#required[@]})); then mapfile -t sorted_sockets < <(printf '%s\n' "${!required[@]}" | LC_ALL=C sort); fi
   for socket in "${sorted_sockets[@]}"; do
     [[ -z "${occupied[$socket]:-}" ]] || continue
+    if [[ -n "${implicit[$socket]:-}" ]]; then
+      warn "端口 ${socket} 已有外部管理的默认入口（${implicit[$socket]##*/}，server_name _），仅域名访问跳过该端口。"
+      continue
+    fi
     {
       echo 'server {'
       line="$socket"; [[ "$line" == 0.0.0.0:* ]] && line="${line#*:}"
