@@ -23,7 +23,7 @@ NC='\033[0m'
 
 # ---------- 全局变量 ----------
 APP_NAME="Nginx-X"
-APP_VERSION="3.4.26"
+APP_VERSION="3.4.27"
 # Alpine 的 nginx 把 server 配置放在 http.d，其他系统用 conf.d
 if [[ -d /etc/nginx/http.d ]]; then
   CONF_DIR="/etc/nginx/http.d"
@@ -1286,6 +1286,22 @@ port_has_ssl_listener() {
   return 1
 }
 
+# 外部管理片段（例如 sing-box 的订阅 server）占用的端口：新建/修改站点时查重提示。
+nginx_port_external_owner() {
+  local p="$1" file
+  for file in "$CONF_DIR"/*.conf; do
+    [[ -f "$file" ]] || continue
+    grep -q '^# managed_by=Nginx-X$' "$file" 2>/dev/null && continue
+    nx_managed_conf_is_helper "$file" && continue
+    nx_conf_is_external_managed "$file" || continue
+    if nx_conf_query keys "$file" 2>/dev/null | awk -F'|' -v port="$p" 'NF==2 {sub(/^.*:/,"",$2); if ($2 == port) found=1} END {exit !found}'; then
+      nx_conf_external_owner "$file"
+      return 0
+    fi
+  done
+  return 1
+}
+
 conf_target_path() {
   local domain="$1"
   local listen_port="$2"
@@ -1663,6 +1679,15 @@ add_reverse_proxy() {
   desired_port="$listen_port"
   create_port="$listen_port"
 
+  local external_port_owner
+  if external_port_owner="$(nginx_port_external_owner "$listen_port")"; then
+    warn "监听端口 ${listen_port} 已被外部管理的 Nginx 配置占用（管理方: ${external_port_owner}）。"
+    warn "与其共用端口会让该外部服务（如 sing-box 订阅）的入口语义变得不可预期。"
+    if ! confirm "仍要写入同一端口？"; then
+      info "已取消内部反代配置。"
+      return 0
+    fi
+  fi
   if is_port_used_os "$listen_port"; then
     warn "监听端口 ${listen_port} 当前已被占用（Nginx 多站点场景通常可复用）。"
     if ! confirm "是否继续写入配置并交由 nginx -t 校验？"; then
@@ -1824,6 +1849,15 @@ add_external_url_proxy() {
   tls_policy="$(nx_select_upstream_tls "$upstream_url" "$stream_upstream_urls")" || return $?
   IFS='|' read -r upstream_tls_verify upstream_ca_file <<< "$tls_policy"
 
+  local external_port_owner
+  if external_port_owner="$(nginx_port_external_owner "$listen_port")"; then
+    warn "监听端口 ${listen_port} 已被外部管理的 Nginx 配置占用（管理方: ${external_port_owner}）。"
+    warn "与其共用端口会让该外部服务（如 sing-box 订阅）的入口语义变得不可预期。"
+    if ! confirm "仍要写入同一端口？"; then
+      info "已取消外部反代配置。"
+      return 0
+    fi
+  fi
   if is_port_used_os "$listen_port"; then
     warn "监听端口 ${listen_port} 当前已被占用（Nginx 多站点场景通常可复用）。"
     if ! confirm "是否继续写入配置并交由 nginx -t 校验？"; then
@@ -1946,6 +1980,44 @@ nx_managed_conf_is_helper() {
       return $? ;;
   esac
   return 1
+}
+
+# Another Nginx configuration manager (e.g. sing-box) may own a fragment through
+# its own marker header. Nginx-X must never import, rewrite, disable or delete
+# such a file: it only recognises and reports it.
+nx_conf_external_owner() {
+  local file="$1"
+  [[ -f "$file" ]] || return 0
+  head -n 5 -- "$file" 2>/dev/null | sed -n 's/^# managed_by=//p' | head -n 1
+}
+
+nx_conf_is_external_managed() {
+  local owner
+  owner="$(nx_conf_external_owner "$1")"
+  [[ -n "$owner" && "$owner" != "Nginx-X" ]]
+}
+
+# Read-only inventory of externally managed fragments, used by the import menu,
+# the port-conflict check and the system info panel. Never offered for import.
+_list_external_managed_confs() {
+  local dir conf real_path
+  local -A seen=()
+  local -a dirs=(
+    "$CONF_DIR"
+    "${NX_SITES_ENABLED_DIR:-/etc/nginx/sites-enabled}"
+    "${NX_SITES_AVAILABLE_DIR:-/etc/nginx/sites-available}"
+  )
+  for dir in "${dirs[@]}"; do
+    [[ -d "$dir" ]] || continue
+    for conf in "$dir"/*.conf "$dir"/*; do
+      [[ -f "$conf" ]] || continue
+      nx_conf_is_external_managed "$conf" || continue
+      real_path="$(realpath "$conf" 2>/dev/null || printf '%s' "$conf")"
+      [[ -n "${seen[$real_path]:-}" ]] && continue
+      seen["$real_path"]=1
+      printf '%s\n' "$conf"
+    done
+  done
 }
 
 # A deleted imported site must not resurrect its unchanged source file on the
@@ -2457,6 +2529,8 @@ _scan_unmanaged_confs() {
     for conf in "$dir"/*.conf "$dir"/*; do
       [[ -f "$conf" ]] || continue
       nx_import_candidate_is_backup "$conf" && continue
+      # 由其他工具管理的片段（例如 sing-box 的订阅 server）不是导入候选
+      nx_conf_is_external_managed "$conf" && continue
       # 跳过已纳管的
       grep -q '^# managed_by=Nginx-X$' "$conf" 2>/dev/null && continue
       # 跳过 Nginx-X 自己生成的辅助配置（状态页、WebSocket map、仅域名兜底、
@@ -2469,6 +2543,7 @@ _scan_unmanaged_confs() {
       # 通过 realpath 去重（sites-enabled 软链接 → sites-available）
       real_path="$(realpath "$conf" 2>/dev/null || echo "$conf")"
       nx_import_candidate_is_backup "$real_path" && continue
+      nx_conf_is_external_managed "$real_path" && continue
       nx_managed_conf_is_helper "$real_path" && continue
       [[ -n "${seen[$real_path]:-}" ]] && continue
       seen["$real_path"]="$conf"
@@ -2535,9 +2610,11 @@ import_single_conf() {
 
   nx_import_candidate_is_backup "$conf" && { error "备份/停用文件不会自动启用，请先人工迁移为活动配置。"; return 1; }
   nx_managed_conf_is_helper "$conf" && { error "辅助配置不是可导入的业务站点。"; return 1; }
+  nx_conf_is_external_managed "$conf" && { error "该配置由 $(nx_conf_external_owner "$conf") 管理，Nginx-X 不会导入外部管理的配置。"; return 1; }
   real_conf="$(realpath -e -- "$conf")" || return 1
   nx_import_candidate_is_backup "$real_conf" && { error "备份/停用来源不能通过链接导入。"; return 1; }
   nx_managed_conf_is_helper "$real_conf" && { error "辅助配置不是可导入的业务站点。"; return 1; }
+  nx_conf_is_external_managed "$real_conf" && { error "该配置由 $(nx_conf_external_owner "$real_conf") 管理，Nginx-X 不会导入外部管理的配置。"; return 1; }
   grep -q '^# managed_by=Nginx-X$' "$real_conf" && { error "该配置已由 Nginx-X 纳管。"; return 1; }
   nx_assert_single_link "$real_conf" || return 1
   source_key="$(nx_import_source_key "$real_conf")" || return 1
@@ -2631,10 +2708,24 @@ import_single_conf() {
 }
 
 import_existing_confs() {
-  local -a unmanaged
+  local -a unmanaged externals
   local scan
   scan="$(_scan_unmanaged_confs)" || return 1
   if [[ -n "$scan" ]]; then mapfile -t unmanaged <<< "$scan"; else unmanaged=(); fi
+
+  local ext_scan one ext_owner ext_ports
+  ext_scan="$(_list_external_managed_confs)" || ext_scan=""
+  if [[ -n "$ext_scan" ]]; then mapfile -t externals <<< "$ext_scan"; else externals=(); fi
+  if [[ ${#externals[@]} -gt 0 ]]; then
+    echo ""
+    info "以下 ${#externals[@]} 个配置由其他工具管理，只读（Nginx-X 不会导入或改写）："
+    for one in "${externals[@]}"; do
+      ext_owner="$(nx_conf_external_owner "$one")"
+      ext_ports="$(nx_conf_query keys "$one" 2>/dev/null | awk -F'|' 'NF==2 {sub(/^.*:/,"",$2); if (!seen[$2]++) printf "%s%s", (n++ ? "," : ""), $2}')"
+      printf '  ⊘ %s  [管理方: %s%s]\n' "$one" "${ext_owner:-未知}" "${ext_ports:+ 端口: $ext_ports}"
+    done
+    echo ""
+  fi
 
   if [[ ${#unmanaged[@]} -eq 0 ]]; then
     info "未发现需要导入的已有配置。"
@@ -3222,6 +3313,12 @@ uninstall_nginx_only() {
   local pkg
   pkg="$(detect_pkg_mgr)"
   warn "将卸载 Nginx 软件包；保留配置、证书和日志供恢复。"
+  local ext_list
+  ext_list="$(_list_external_managed_confs 2>/dev/null || true)"
+  if [[ -n "$ext_list" ]]; then
+    warn "检测到由其他工具管理的 Nginx 配置：卸载 Nginx 会中断其对外服务（例如 sing-box 节点订阅）。"
+    printf '%s\n' "$ext_list" | sed 's/^/    /'
+  fi
   confirm "确认继续卸载 Nginx？" || return "${NX_UNINSTALL_CANCEL_RC:-0}"
   if check_cmd systemctl; then
     ${SUDO} systemctl stop nginx || { error "停止失败，已取消卸载。"; return 1; }
