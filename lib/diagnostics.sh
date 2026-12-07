@@ -739,20 +739,23 @@ nx_traffic_rows() {
 # No sourcing state files, dependency setup, migration or acme invocation.
 # Even a tampered DNS configuration must never execute or display its values.
 system_info_panel() {
-  local enabled=0 file
+  local enabled=0 external=0 file
   if [[ ! -r "$CONF_DIR" || ! -x "$CONF_DIR" ]]; then
     enabled=未知
+    external=未知
   else
     for file in "$CONF_DIR"/*.conf; do
       [[ -f "$file" ]] || continue
       nx_managed_conf_is_helper "$file" && continue
       ((enabled+=1))
+      if nx_conf_is_external_managed "$file"; then ((external+=1)); fi
     done
   fi
-  python3 - "${NX_OS_RELEASE:-/etc/os-release}" "$CONF_DIR" "$SSL_DIR" "$DNS_CONF" "$HOME/.acme.sh/acme.sh" "$enabled" <<'PYINFO'
+  python3 - "${NX_OS_RELEASE:-/etc/os-release}" "$CONF_DIR" "$SSL_DIR" "$DNS_CONF" "$HOME/.acme.sh/acme.sh" "$enabled" "$external" <<'PYINFO'
 import pathlib, re, shlex, sys
 osfile, conf, ssl, dns, acme = map(pathlib.Path, sys.argv[1:6])
 enabled = sys.argv[6]
+external = sys.argv[7]
 name = '未知'
 try:
     for line in osfile.read_text().splitlines():
@@ -762,6 +765,8 @@ try:
 except (OSError, ValueError): pass
 print('系统: ' + ''.join(c for c in name if c.isprintable()))
 print('已启用站点配置数: ' + str(enabled))
+if external not in ('未知', '0'):
+    print('其中外部工具管理的配置: ' + str(external))
 try: certs = sum(p.is_file() for p in ssl.glob('*/fullchain.pem'))
 except OSError: certs = '未知'
 print('已部署证书数: ' + str(certs))
