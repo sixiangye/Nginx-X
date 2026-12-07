@@ -1,6 +1,6 @@
 # Nginx-X
 
-![Version](https://img.shields.io/badge/version-3.4.26-blue)
+![Version](https://img.shields.io/badge/version-3.4.27-blue)
 
 基于 Bash 的 Nginx 交互式管理工具，面向 Ubuntu、Debian、CentOS/RHEL、Alpine 和 OpenWrt。通过数字菜单完成 Nginx 安装升级、反向代理、证书、访问策略、运行检查和安全卸载；所有受管配置变更都会先校验，再尝试重载，失败时恢复事务范围内的文件。
 
@@ -73,6 +73,20 @@ APT/RPM 优先使用 nginx.org，失败时按发行版和真实元数据尝试 U
 HTTPS 新建和保留式转换会根据实际 Nginx 版本选择 `http2 on;` 或旧式 `listen ... http2;` 语法；版本未知时保守使用旧语法。只更新脚本不会自动改写现有站点；Nginx 1.25.1 起采用新式语法，需具备 HTTP/2 模块。复杂自定义配置不会盲目重建；关闭 HTTPS 会恢复 HTTP，请安排维护窗口。降级 Nginx 前须人工检查现有新式指令。
 
 官方指令说明：<https://nginx.org/en/docs/http/ngx_http_v2_module.html#http2>（1.25.1 引入；`listen http2` 同时弃用）。
+
+## 与其他 Nginx 管理工具共存（如 sing-box）
+
+Nginx-X 只管理带 `# managed_by=Nginx-X` 头的配置，第三方工具（例如 sing-box 的节点订阅）用同样的标记协议声明自己的片段。共存契约如下：
+
+- **主配置所有权**：`nginx.conf` 只由 Nginx-X 写（并只在 `conf.d`/`http.d` 位于 http 块之外时注入 WebSocket map）。外部工具声明 `# managed_by=<工具名>` 后，Nginx-X 不会改写其片段，也不会导入、停用或删除它。
+- **目录与命名**：双方都从 `nginx.conf` 的 include 图定位 server 片段目录（Alpine 优先 `http.d`，其余 `conf.d`），因此不会被拆到两个互不可见的目录。
+- **外部配置只读可见**：`导入已有配置` 会把外部管理的片段列为「只读」条目并显示其端口，不再作为待导入候选；`运行状态` 会单独统计「其中外部工具管理的配置」数量。
+- **端口提示**：新建/修改站点时，若端口已被外部管理的片段占用，会明确提示管理方并二次确认，而不是静默复用。
+- **仅域名访问避让**：外部片段用 `server_name _` 占用某端口时，它已承担该端口的隐式默认入口；Nginx-X 的 catch-all 会跳过该端口并打印原因，避免把订阅链接打成 444。
+- **事务回滚边界**：事务失败回滚时只恢复 Nginx-X 自己写过的文件；外部片段在事务期间若被其所有者写入，保留现文件并放行，绝不静默回滚第三方内容。
+- **卸载提示**：卸载 Nginx 前会列出外部管理的片段并提示「会中断其对外服务」。
+
+sing-box 侧的对应约定见其 README：只写自己的片段、订阅端口独占（默认拒绝 80/443 与已占用端口）、配置写入与 `nginx -t` 在同一把目录锁内完成、关闭订阅只停片段不停服务、卸载不卸载 nginx 也不回滚 `nginx.conf`。
 
 ## 功能参考
 
