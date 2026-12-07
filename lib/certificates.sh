@@ -1411,8 +1411,9 @@ try:
         pub=run(['openssl','pkey','-pubin','-outform','DER'],input=public,stdout=subprocess.PIPE).stdout
         if key!=pub: raise RuntimeError('certificate/private key mismatch')
         # Parse SAN/CN ourselves: OpenSSL 1.0.2 (CentOS 7) has no -checkhost and
-        # ssl._ssl._test_decode_cert is a CPython private API.
-        cert_text=output(['openssl','x509','-in',stage+'/fullchain.pem','-noout','-text'])
+        # ssl._ssl._test_decode_cert is a CPython private API. Text output must
+        # be decoded: re patterns are strings, check_output returns bytes.
+        cert_text=run(['openssl','x509','-in',stage+'/fullchain.pem','-noout','-text'],capture_output=True,text=True).stdout
         names=re.findall(r'DNS:([^,\s]+)',cert_text)
         if not names:
             m=re.search(r'Subject:.*?CN\s*=\s*([^,\n/]+)',cert_text)
