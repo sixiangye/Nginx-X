@@ -80,12 +80,26 @@ nx_transaction() (
   nx_transaction_restore() {
     error "配置应用失败，正在恢复本次操作前的配置与访问策略。"
     # Only this configured directory is restored; never touch nginx system paths.
-    local path
+    local path base
+    # 1) 删除本次事务期间出现或改动过的纳管文件。外部管理片段（例如 sing-box
+    #    的订阅 server）绝不删除：它们可能正被其所有者写入。
     for path in "$CONF_DIR"/* "$CONF_DIR"/.[!.]* "$CONF_DIR"/..?*; do
       [[ -e "$path" || -L "$path" ]] || continue
+      nx_conf_is_external_managed "$path" && continue
       ${SUDO} rm -rf -- "$path" || rc=1
     done
-    ${SUDO} cp -a "$snapshot/conf/." "$CONF_DIR/" || rc=1
+    # 2) 逐项从快照恢复；外部管理片段只在其缺失时补回，否则保留现文件，
+    #    避免把第三方在事务期间的合法写入静默回滚掉。
+    while IFS= read -r -d '' path; do
+      base="${path##*/}"
+      if nx_conf_is_external_managed "$path"; then
+        if [[ ! -e "$CONF_DIR/$base" && ! -L "$CONF_DIR/$base" ]]; then
+          ${SUDO} cp -a -- "$path" "$CONF_DIR/$base" || rc=1
+        fi
+        continue
+      fi
+      ${SUDO} cp -a -- "$path" "$CONF_DIR/$base" || rc=1
+    done < <(${SUDO} find "$snapshot/conf" -mindepth 1 -maxdepth 1 -print0)
     if (( main_existed )); then
       ${SUDO} rm -f "$NGINX_MAIN_CONF" || rc=1
       ${SUDO} cp -a "$snapshot/main" "$NGINX_MAIN_CONF" || rc=1
